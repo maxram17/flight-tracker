@@ -36,11 +36,11 @@ FLY_DAY_BEFORE = True           # fly to the gateway the day before the internat
 HOTEL_NIGHT = 0                 # staying with friends in every gateway city
 
 PLANNED = {                     # planned date of each flight (the windows are +/- FLEX_DAYS)
-    "A": "2027-04-20",          # Denver/gateway -> Tokyo
-    "B": "2027-04-28",          # Tokyo -> Seoul
-    "C": "2027-05-05",          # Seoul -> Denver/gateway   (trips that fly home from Seoul)
-    "D": "2027-05-04",          # Seoul -> Tokyo            (trips that fly home from Tokyo)
-    "E": "2027-05-05",          # Tokyo -> Denver/gateway   (trips that fly home from Tokyo)
+    "A": "2027-04-05",          # Denver/gateway -> Tokyo (lands next day; climbing World Cup Tokyo Apr 9-11)
+    "B": "2027-04-14",          # Tokyo -> Seoul (earliest Apr 12, the day after the finals)
+    "C": "2027-04-21",          # Seoul -> Denver/gateway   (trips that fly home from Seoul)
+    "D": "2027-04-20",          # Seoul -> Tokyo            (trips that fly home from Tokyo)
+    "E": "2027-04-21",          # Tokyo -> Denver/gateway   (trips that fly home from Tokyo)
 }
 FLEX_OVERRIDE = {}              # e.g. {"A": 0} to lock the first flight's date
 # =====================================================================
