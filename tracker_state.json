@@ -808,7 +808,7 @@
  },
  "fallback_last_time": 1797750695.5615687,
  "serp_usage": {
-  "2026-12": 95
+  "2026-12": 99
  },
  "multi_cache": {
   "A@2027-04-18@DEN+B@2027-04-27@-": [
@@ -1054,8 +1054,35 @@
    "name": "L&S City Oasis Zoshigaya-03",
    "rating": 4.7,
    "kind": "apartment",
-   "link": "https://www.booking.com/hotel/jp/l-amp-s-city-oasis-zoshigaya.en-gb.html?aid=2068758&utm_source=seogooglelocal&utm_medium=description&utm_term=hotel-17012416&utm_campaign=en-gb&label=seogooglelocal-link-imagesaow-hotel-17012416_grp-0_gendate-20261216",
-   "time": 1797754819.6129012
+   "link": "https://www.booking.com/hotel/jp/l-amp-s-city-oasis-zoshigaya.en-gb.html",
+   "top": [
+    {
+     "rate": 56.0,
+     "name": "L&S City Oasis Zoshigaya-03",
+     "rating": 4.7,
+     "kind": "apartment",
+     "link": "https://www.booking.com/hotel/jp/l-amp-s-city-oasis-zoshigaya.en-gb.html"
+    },
+    {
+     "rate": 130.0,
+     "name": "APA Hotel Higashi-Shinjuku Kabukicho East",
+     "rating": 4,
+     "kind": "hotel",
+     "link": "https://www.apahotel.com/hotel/syutoken/tokyo/higashishinjuku-kabukicho-higashi/?utm_source=google&utm_medium=maps"
+    },
+    {
+     "rate": 134.0,
+     "name": "Hotel Yuni Star-Club",
+     "rating": 4.9,
+     "kind": "hotel",
+     "link": "https://www.google.com/travel/search?q=Hotel%20Yuni%20Star-Club%20Tokyo"
+    }
+   ],
+   "dates": [
+    "2027-04-21",
+    "2027-04-28"
+   ],
+   "time": 1797755050.7192292
   },
   "Seoul": {
    "rate": 71.0,
@@ -1063,8 +1090,35 @@
    "rating": 4.3,
    "kind": "hotel",
    "link": "http://mdecoguest.com/",
-   "time": 1797754820.965727
+   "top": [
+    {
+     "rate": 71.0,
+     "name": "Myeongdong ECO House",
+     "rating": 4.3,
+     "kind": "hotel",
+     "link": "http://mdecoguest.com/"
+    },
+    {
+     "rate": 87.0,
+     "name": "Namsan Hideout",
+     "rating": 5.0,
+     "kind": "apartment",
+     "link": "https://www.bluepillow.com/search/65cad392671b07d23c7098c0?dest=bkng&cat=Apartment&p_id=589df47f7c00cb10c8da47f9&language=en"
+    },
+    {
+     "rate": 120.0,
+     "name": "Beyond Residence Jongno",
+     "rating": 4.4,
+     "kind": "apartment",
+     "link": "https://www.google.com/travel/search?q=Beyond%20Residence%20Jongno%20Seoul"
+    }
+   ],
+   "dates": [
+    "2027-04-28",
+    "2027-05-05"
+   ],
+   "time": 1797755050.8362427
   }
  },
- "hotel_last_time": 1797754820.965727
+ "hotel_last_time": 1797755050.8362427
 }
