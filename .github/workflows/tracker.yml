@@ -1,8 +1,9 @@
 name: flight-tracker
 
 on:
-  schedule:
-    - cron: "17 */3 * * *"   # every 3 hours (times are UTC)
+  # PAUSED - remove the # on the next 2 lines to turn automatic runs back on
+  # schedule:
+  #   - cron: "17 */3 * * *"   # every 3 hours (times are UTC)
   workflow_dispatch:          # adds a "Run workflow" button
 
 permissions:
