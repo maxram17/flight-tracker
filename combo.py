@@ -12,7 +12,8 @@
 
 # ======================= SETTINGS (edit these) =======================
 TARGET = 1000                   # alert when the whole trip is at or under this
-FLEX_DAYS = 3                   # search this many days before AND after each planned date
+TOKYO_RT_TARGET = 700           # separate alert: a round-trip ticket US<->Tokyo at or under this (ticket only)
+FLEX_DAYS = 2                   # search this many days before AND after each planned date
 CHECK_EVERY_HOURS = 8           # only used when running on a PC (GitHub uses tracker.yml)
 SERPAPI_MONTHLY_SEARCHES = 250  # your SerpApi plan: 250 free, 1000 Starter ($25), 5000 Developer ($75)
 CLOUD_SEARCHES_PER_DAY = 5      # the daily cloud backup check uses this many (5 = one-way calendars)
@@ -352,13 +353,34 @@ def update_hotels(state, key):
         state["hotels_fresh"] = True    # send the weekly trip update after this check
 
 
-def hotel_section(state):
+def booking_link(name, place, cin, cout):
+    # Booking.com in English, dates and 1 adult already filled in
+    return ("https://www.booking.com/searchresults.html?" + urllib.parse.urlencode(
+        {"ss": f"{name}, {place}", "checkin": cin, "checkout": cout, "group_adults": 1,
+         "selected_currency": "USD", "lang": "en-us"}))
+
+
+def stay_dates(trip, legs, ds):
+    # check-in/check-out per city from flight dates (US flights land in Tokyo the next day)
+    d = dict(zip(legs, ds))
+    arrive = (date.fromisoformat(d["A"]) + timedelta(days=1)).isoformat()
+    if trip == "home from Seoul":
+        return {"Tokyo": [(arrive, d["B"])], "Seoul": [(d["B"], d["C"])]}
+    return {"Tokyo": [(arrive, d["B"]), (d["D"], d["E"])], "Seoul": [(d["B"], d["D"])]}
+
+
+def hotel_section(state, dates=None):
     lines = []
     for place, h in state.get("hotels", {}).items():
-        d = h.get("dates")
-        lines.append(f"\n{place} top 3" + (f" ({nice(d[0])}-{nice(d[1])} prices)" if d else "") + ":")
+        stays = (dates or {}).get(place) or [tuple(h.get("dates") or (PLANNED["A"], PLANNED["B"]))]
+        stays = [s for s in stays if s[0] < s[1]] or stays
+        cin, cout = stays[0]
+        when = " and ".join(f"{nice(a)}-{nice(b)}" for a, b in stays)
+        lines.append(f"\n{place} top 3 (links set for {nice(cin)}-{nice(cout)}, 1 adult"
+                     + (f"; 2nd stay {when.split(' and ')[1]}" if len(stays) > 1 else "") + "):")
         for i, o in enumerate(h.get("top") or [h], 1):
-            lines.append(f"{i}. ${o['rate']:,.0f}/night  {o['name']} ({o['kind']}, {o['rating']})\n   {o['link']}")
+            lines.append(f"{i}. ${o['rate']:,.0f}/night  {o['name']} ({o['kind']}, {o['rating']})\n"
+                         f"   {booking_link(o['name'], place, cin, cout)}")
     return "\n".join(lines)
 
 
@@ -399,10 +421,18 @@ def send(msg):
         chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
         if not (token and chat):
             token, chat = open("telegram.txt", encoding="utf-8-sig").read().split()[:2]
-        data = json.dumps({"chat_id": chat, "text": msg[:4000]}).encode("utf-8")
-        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
-                                     data=data, headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=30)
+        parts, cur = [], ""
+        for line in msg.split("\n"):        # Telegram max is 4096 chars: split at line breaks
+            if len(cur) + len(line) + 1 > 3900 and cur:
+                parts.append(cur)
+                cur = ""
+            cur += line[:3900] + "\n"
+        parts.append(cur)
+        for part in parts:
+            data = json.dumps({"chat_id": chat, "text": part, "disable_web_page_preview": True}).encode("utf-8")
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                                         data=data, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=30)
         print("   Telegram sent.")
     except Exception as e:
         print(f"   Telegram FAILED ({type(e).__name__}). Check the Telegram secrets / telegram.txt")
@@ -639,7 +669,17 @@ def check(state, first_run):
         label, detail = describe(*r)
         stay_rows.append((tot, r[0], stay, label, detail + " | " + sdesc))
     if with_stays:
-        info["stay_links"] = links(*with_stays[0][3])
+        r = with_stays[0][3]
+        info["stay_links"] = links(*r)
+        info["stay_dates"] = stay_dates(r[1], r[2], r[3])
+
+    # cheapest round-trip ticket US<->Tokyo (Denver or any gateway), ticket price only
+    rts = [(p, t) for t, p in prices.items() if p and len(t) == 2 and kind_of(t) == "round-trip"
+           and t[0][0] == "A" and t[1][0] == "E"]
+    if rts:
+        p, t = min(rts)
+        info["tokyo_rt"] = (p, ticket_name(t), ticket_link(t), t[0][2])
+        print(f"\nCheapest Tokyo round trip: ${p:,.0f}  {ticket_name(t)}")
 
     mins = (time.time() - t_start) / 60
     print(f"\nRanked {len(found):,} of {total_n:,} possible combos ({mins:.0f} min). Top 10:")
@@ -656,11 +696,17 @@ def check(state, first_run):
 def trip_report(rows, n_found, state, stay_rows, info):
     # the message body: cheapest flights + links, top 3 places per city + links, best with stays
     best, label, detail = rows[0]
-    out = [f"FLIGHTS: cheapest ${best:,.0f}", "\n".join("- " + d for d in detail.split(" | ")),
-           "Book / look:", info.get("flight_links", "")]
+    out = []
+    if info.get("tokyo_rt"):
+        p, name, link, u = info["tokyo_rt"]
+        out.append(f"TOKYO ROUND TRIP: cheapest ${p:,.0f} (target ${TOKYO_RT_TARGET:,})\n- {name}"
+                   + (f" (+ GoWild Denver<->{u} ~${2 * GOWILD_EACH_WAY})" if u != HOME else "")
+                   + f"\n{link}\n")
+    out += [f"FLIGHTS, WHOLE TRIP: cheapest ${best:,.0f}", "\n".join("- " + d for d in detail.split(" | ")),
+            "Book / look:", info.get("flight_links", "")]
     if state.get("hotels"):
         out.append("\nPLACES TO STAY (cheapest, 4.0+ rated, up to $" + f"{HOTEL_MAX_PER_NIGHT}/night):"
-                   + hotel_section(state))
+                   + hotel_section(state, info.get("stay_dates")))
     if stay_rows:
         tot, fl, stay, slabel, sdetail = stay_rows[0]
         out.append(f"\nBEST WHOLE TRIP WITH STAYS: ${tot:,.0f} (flights ${fl:,.0f} + stays ${stay:,.0f})\n"
@@ -713,6 +759,12 @@ def log_and_alert(rows, n_found, state, first_run, stay_rows=(), info=None):
     with open("combos.csv", "a", newline="", encoding="utf-8") as f:
         csv.writer(f).writerow([now, round(best), label])
 
+    if info.get("tokyo_rt"):
+        p, name, link, u = info["tokyo_rt"]
+        last_rt = state.get("last_tokyo_rt_alert")
+        if p <= TOKYO_RT_TARGET and (last_rt is None or p < last_rt):
+            reasons.insert(0, f"TOKYO ROUND TRIP ALERT: ${p:,.0f} (target ${TOKYO_RT_TARGET:,}): {name}")
+            state["last_tokyo_rt_alert"] = p
     last_alert = state.get("last_alert_price")
     if best <= TARGET and (last_alert is None or best < last_alert):
         reasons.insert(0, f"FLIGHT ALERT: flights ${best:,.0f} (target ${TARGET:,})")
