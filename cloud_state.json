@@ -1,7 +1,8 @@
 {
  "serp_usage": {
-  "2026-12": 5
+  "2026-12": 10
  },
- "serp_problem_sent": false,
- "last_cloud_run": 1797754588.8978863
+ "serp_problem_sent": true,
+ "last_cloud_run": 1797781978.8257508,
+ "last_price_check": 1797781978.8257508
 }
