@@ -19,6 +19,15 @@ CLOUD_SEARCHES_PER_DAY = 5      # the daily cloud backup check uses this many (5
 MULTI_TOP_DATES = 3             # multi-city tickets: price the cheapest-looking N date sets of each
 OPENJAW_TOP_DATES = 10          # Denver->Tokyo / Seoul->Denver open-jaw: cheapest-looking N date pairs (0 = all 49)
 PC_STALE_HOURS = 14             # cloud check alerts if the PC hasn't finished a run in this long
+CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N days (the PC watchdog runs daily)
+
+# Hotels (SerpApi Google Hotels, from the PC): nights follow the flight dates
+HOTEL_EVERY_DAYS = 7            # re-check hotel prices this often (4 SerpApi searches each time)
+HOTEL_MAX_PER_NIGHT = 150       # ignore places above this (USD per night)
+HOTEL_MIN_RATING = 4.0          # ignore places rated below this
+HOTEL_AREAS = {"Tokyo": "Shinjuku, Tokyo", "Seoul": "Myeongdong, Seoul"}  # central, near trains
+HOTEL_STARS = "3,4,5"           # hotel classes to include (no hostels/capsules)
+HOTEL_SKIP_WORDS = ("hostel", "capsule", "dorm", "guesthouse", "guest house", "bunk")
 
 GATEWAYS = ["LAX", "SFO", "SEA", "LAS"]  # cities to reach on GoWild ([] to turn this off)
 GOWILD_EACH_WAY = 120           # GoWild cost per flight incl. checked bag (~$240 round trip)
@@ -55,7 +64,8 @@ except ImportError:
 
 STATE_FILE = "tracker_state.json"
 CLOUD_STATE_FILE = "cloud_state.json"
-PC_SERP_BUDGET = max(0, SERPAPI_MONTHLY_SEARCHES - 31 * CLOUD_SEARCHES_PER_DAY)  # what the PC may spend
+PC_SERP_BUDGET = max(0, SERPAPI_MONTHLY_SEARCHES - -(-31 // CLOUD_PRICE_EVERY_DAYS) * CLOUD_SEARCHES_PER_DAY)
+# (what the PC may spend per month on hotels + multi-city: the plan minus the cloud check)
 PAUSE = float(os.environ.get("FF_PAUSE") or 8)  # seconds between free searches, so Google doesn't block us
 SERPAPI_CALENDAR_BACKUP = False # SerpApi date calendars as backup when Google blocks (off: returned nothing, wasted searches)
 MULTI_MAX_AGE_DAYS = 10         # ignore saved multi-city prices older than this
@@ -282,6 +292,72 @@ def pace_ok(state, cost, last_name):
     return waited >= gap - 0.2, gap - waited
 
 
+# ---------------- Hotels (SerpApi Google Hotels) ----------------
+def hotel_search(place, check_in, check_out, rentals, key, state):
+    p = {"engine": "google_hotels", "q": HOTEL_AREAS[place], "check_in_date": check_in,
+         "check_out_date": check_out, "adults": 1, "sort_by": 3, "max_price": HOTEL_MAX_PER_NIGHT}
+    if rentals:
+        p["vacation_rentals"] = "true"
+    else:
+        p["rating"] = 8                 # 4.0+
+        p["hotel_class"] = HOTEL_STARS  # real hotels, not hostels/capsules
+    data = serp_get(p, key, state)
+    best = None
+    for pr in (data or {}).get("properties") or []:
+        rate = to_price((pr.get("rate_per_night") or {}).get("extracted_lowest"))
+        rating = pr.get("overall_rating") or 0
+        name = (pr.get("name") or "").lower()
+        if any(w in name for w in HOTEL_SKIP_WORDS):
+            continue
+        if rate and rate <= HOTEL_MAX_PER_NIGHT and rating >= HOTEL_MIN_RATING \
+                and (best is None or rate < best["rate"]):
+            best = {"rate": rate, "name": pr.get("name", "?"), "rating": round(rating, 1),
+                    "kind": "apartment" if rentals else "hotel", "link": pr.get("link", "")}
+    n = len((data or {}).get("properties") or [])
+    print(f"   {place} {'apartments' if rentals else 'hotels'}: {n} results, best: "
+          + (f"${best['rate']:,.0f}/night {best['name']} ({best['rating']})" if best else "none"))
+    return best, data is not None
+
+
+def update_hotels(state, key):
+    hotels = state.setdefault("hotels", {})
+    if time.time() - state.get("hotel_last_time", 0) < HOTEL_EVERY_DAYS * 86400 - 3600:
+        return
+    print("Checking hotel prices (SerpApi, 4 searches)...")
+    arrive = (date.fromisoformat(PLANNED["A"]) + timedelta(days=1)).isoformat()
+    stays = {"Tokyo": (arrive, PLANNED["B"]), "Seoul": (PLANNED["B"], PLANNED["C"])}
+    tried = False
+    for place, (cin, cout) in stays.items():
+        opts = []
+        for rentals in (False, True):
+            b, ok = hotel_search(place, cin, cout, rentals, key, state)
+            tried = tried or ok
+            if b:
+                opts.append(b)
+        if opts:
+            hotels[place] = dict(min(opts, key=lambda o: o["rate"]), time=time.time())
+    if tried:
+        state["hotel_last_time"] = time.time()
+
+
+def stays_cost(trip, legs, ds, state):
+    # nights per city from the flight dates; flights from the US land in Tokyo the next day
+    h = state.get("hotels", {})
+    if "Tokyo" not in h or "Seoul" not in h:
+        return None
+    d = {l: date.fromisoformat(x) for l, x in zip(legs, ds)}
+    tokyo = (d["B"] - d["A"]).days - 1
+    if trip == "home from Seoul":
+        seoul = (d["C"] - d["B"]).days
+    else:
+        seoul = (d["D"] - d["B"]).days
+        tokyo += (d["E"] - d["D"]).days
+    tr, sr = h["Tokyo"]["rate"], h["Seoul"]["rate"]
+    cost = tokyo * tr + seoul * sr
+    return cost, (f"Stays: Tokyo {tokyo} nights x ${tr:,.0f} + Seoul {seoul} nights x ${sr:,.0f} "
+                  f"= ${cost:,.0f}")
+
+
 # ---------------- Telegram ----------------
 def send(msg):
     try:
@@ -440,6 +516,9 @@ def check(state, first_run):
     print(f"Have prices for {got} of {len(all_simple)} one-way/round-trip tickets "
           f"(gateways not searched this time use saved prices).")
 
+    if key:
+        update_hotels(state, key)
+
     cache = state.setdefault("multi_cache", {})
     if key and got:
         chosen = pick_multi(multi_tickets(), prices)
@@ -490,8 +569,7 @@ def check(state, first_run):
                         found.append((s, trip, legs, ds, uo, ub, pi))
     found.sort(key=lambda r: r[0])
 
-    rows = []
-    for s, trip, legs, ds, uo, ub, pi in found[:50]:
+    def describe(s, trip, legs, ds, uo, ub, pi):
         ts = [tuple((l, ds[legs.index(l)], us_of(l, uo, ub)) for l in g) for g in PARTS[trip][pi]]
         names = [ticket_name(t) for t in ts]
         detail = [f"{n} ${price_of(t):,.0f}" for n, t in zip(names, ts)]
@@ -503,18 +581,53 @@ def check(state, first_run):
         if ub != HOME:
             names.append(f"GoWild {ub}->Denver {nice(ds[-1])}")
             detail.append(f"GoWild {ub}->Denver {nice(ds[-1])} ~${GOWILD_EACH_WAY}")
-        rows.append((s, " + ".join(names) + f" ({trip})", " | ".join(detail)))
+        return " + ".join(names) + f" ({trip})", " | ".join(detail)
+
+    rows = [(r[0], *describe(*r)) for r in found[:50]]
+
+    # flights + stays: nights in each city follow the flight dates, at the cheapest saved nightly rate
+    with_stays = []
+    for r in found:
+        st = stays_cost(r[1], r[2], r[3], state)
+        if st:
+            with_stays.append((r[0] + st[0], st[0], st[1], r))
+    with_stays.sort(key=lambda x: x[0])
+    stay_rows = []
+    for tot, stay, sdesc, r in with_stays[:10]:
+        label, detail = describe(*r)
+        stay_rows.append((tot, r[0], stay, label, detail + " | " + sdesc))
 
     mins = (time.time() - t_start) / 60
     print(f"\nRanked {len(found):,} of {total_n:,} possible combos ({mins:.0f} min). Top 10:")
     for i, (tot, label, _) in enumerate(rows[:10], 1):
         print(f"{i:2d}. ${tot:,.0f}  {label}")
+    if stay_rows:
+        print("\nTop 5 with hotels (flights + stays):")
+        for i, (tot, fl, stay, label, _) in enumerate(stay_rows[:5], 1):
+            print(f"{i:2d}. ${tot:,.0f} = flights ${fl:,.0f} + stays ${stay:,.0f}  {label}")
     save_state(state)
-    return rows, len(found)
+    return rows, len(found), stay_rows
 
 
-def log_and_alert(rows, n_found, state, first_run):
+def log_and_alert(rows, n_found, state, first_run, stay_rows=()):
     now = datetime.now().isoformat(timespec="minutes")
+    stay_msg = ""
+    if stay_rows:
+        tot, fl, stay, label, detail = stay_rows[0]
+        with open("stays.csv", "a", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow([now, round(tot), round(fl), round(stay), label, detail])
+        h = state.get("hotels", {})
+        stay_msg = (f"\n\nWith hotels, best whole trip: ${tot:,.0f} (flights ${fl:,.0f} + stays ${stay:,.0f})\n"
+                    f"{label}\n" + "\n".join(
+                        f"{c}: {v['name']} ({v['kind']}, {v['rating']}) ${v['rate']:,.0f}/night"
+                        for c, v in h.items()))
+        prev_best = state.get("best_with_stays")
+        if prev_best is None:
+            send("Hotel tracking is on." + stay_msg + f"\n{detail}")
+        elif tot < prev_best - 1:
+            send(f"New low with hotels: ${tot:,.0f} (was ${prev_best:,.0f})\n"
+                 f"Flights ${fl:,.0f} + stays ${stay:,.0f}\n{detail}")
+        state["best_with_stays"] = min(tot, prev_best if prev_best is not None else tot)
     if not rows:
         print("No complete combos this time.")
         if not state.get("problem_sent"):
@@ -556,7 +669,7 @@ def log_and_alert(rows, n_found, state, first_run):
             extra = (f"\n\nSelf-check, Denver-Tokyo round trip: fast-flights ${a:,.0f}, SerpApi "
                      + (f"${b:,.0f}" if b else "n/a"))
             state["rt_check_sent"] = True
-        send(f"{msg}\n{detail}\n\nTop 3 of {n_found:,} priced combos:\n{top3}{extra}")
+        send(f"{msg}\n{detail}\n\nTop 3 of {n_found:,} priced combos:\n{top3}{extra}{stay_msg}")
         if best <= TARGET:
             state["last_alert_price"] = best
     save_state(state)
@@ -590,9 +703,13 @@ def cloud_check():
         cs["stale_sent_for"] = None
 
     key = serp_key()
+    due = now - cs.get("last_price_check", 0) > CLOUD_PRICE_EVERY_DAYS * 86400 - 3 * 3600
     if not key:
         print("No SerpApi key: skipping the price check.")
+    elif not due:
+        print(f"Price check runs every {CLOUD_PRICE_EVERY_DAYS} days: not due today.")
     else:
+        cs["last_price_check"] = now
         ow = {}
         for leg in "ABCDE":
             u = HOME if leg in "ACE" else None
@@ -658,8 +775,8 @@ def main():
     while True:
         state = load_state()
         try:
-            rows, n_found = check(state, first_run)
-            log_and_alert(rows, n_found, state, first_run)
+            rows, n_found, stay_rows = check(state, first_run)
+            log_and_alert(rows, n_found, state, first_run, stay_rows)
             state["last_run"] = time.time()
             if state.get("crash_sent"):
                 state["crash_sent"] = False
