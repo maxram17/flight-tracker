@@ -25,11 +25,14 @@ CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N d
 # Hotels (SerpApi Google Hotels, from the PC): nights follow the flight dates
 HOTEL_EVERY_DAYS = 7            # re-check hotel prices this often (4 SerpApi searches each time)
 HOTEL_MAX_PER_NIGHT = 150       # ignore places above this (USD per night)
-HOTEL_MIN_RATING = 4.0          # ignore places rated below this
+HOTEL_MIN_RATING = 4.0          # ignore places rated below this (Google rating, out of 5)
+HOTEL_MIN_REVIEWS = 50          # ...or with fewer reviews than this (a 5.0 from 3 people means nothing)
 HOTEL_AREAS = {"Tokyo": ["Shinjuku, Tokyo", "Ikebukuro, Tokyo", "Ueno, Tokyo", "Akihabara, Tokyo"],
                "Seoul": ["Myeongdong, Seoul", "Hongdae, Seoul"]}  # all on main train lines
 HOTEL_STARS = "3,4,5"           # hotel classes to include (no hostels/capsules)
-HOTEL_SKIP_WORDS = ("hostel", "capsule", "dorm", "guesthouse", "guest house", "bunk")
+HOTEL_SKIP_WORDS = ("hostel", "capsule", "dorm", "guesthouse", "guest house", "bunk", "goshiwon",
+                    "shared bath", "shared toilet", "shared shower")
+HOTEL_SITES = ("booking.com", "agoda", "expedia", "hotels.com", "trip.com", "airbnb", "vrbo")  # preferred
 
 GATEWAYS = ["LAX", "SFO", "SEA", "LAS"]  # cities to reach on GoWild ([] to turn this off)
 GOWILD_EACH_WAY = 120           # GoWild cost per flight incl. checked bag (~$240 round trip)
@@ -311,8 +314,9 @@ def hotel_search(place, area, check_in, check_out, rentals, key, state):
         name = pr.get("name") or "?"
         if any(w in name.lower() for w in HOTEL_SKIP_WORDS):
             continue
-        if rate and rate <= HOTEL_MAX_PER_NIGHT and rating >= HOTEL_MIN_RATING:
-            found.append({"rate": rate, "name": name, "rating": round(rating, 1),
+        reviews = pr.get("reviews") or 0
+        if rate and rate <= HOTEL_MAX_PER_NIGHT and rating >= HOTEL_MIN_RATING and reviews >= HOTEL_MIN_REVIEWS:
+            found.append({"rate": rate, "name": name, "rating": round(rating, 1), "reviews": reviews,
                           "kind": "apartment" if rentals else "hotel", "area": area.split(",")[0],
                           "token": pr.get("property_token"), "source": "Google (any site)",
                           "link": booking_link(name, place, check_in, check_out)})
@@ -352,7 +356,8 @@ def hotel_details(o, place, check_in, check_out, key, state):
             sites.append((r, s))
     if not sites:
         return o
-    r, s = min(sites, key=lambda x: x[0])
+    good = [x for x in sites if x[1].get("official") or any(w in (x[1].get("source") or "").lower() for w in HOTEL_SITES)]
+    r, s = min(good or sites, key=lambda x: x[0])     # cheapest on a major site (or the hotel's own)
     total = to_price((s.get("total_rate") or {}).get("extracted_lowest"))
     return dict(o, rate=r, total=total, source=s.get("source", "?"), link=final_url(s["link"]))
 
@@ -362,6 +367,11 @@ def update_hotels(state, key):
     if time.time() - state.get("hotel_last_time", 0) < HOTEL_EVERY_DAYS * 86400 - 3600:
         return
     n = sum(2 * len(a) for a in HOTEL_AREAS.values()) + 3 * len(HOTEL_AREAS)
+    used = state.get("serp_usage", {}).get(datetime.now().strftime("%Y-%m"), 0)
+    if used + n > PC_SERP_BUDGET:
+        print(f"Hotels: not enough SerpApi searches left this month ({used} of {PC_SERP_BUDGET} used), "
+              f"checking again next run")
+        return
     print(f"Checking hotel prices (SerpApi, about {n} searches)...")
     arrive = (date.fromisoformat(PLANNED["A"]) + timedelta(days=1)).isoformat()
     stays = {"Tokyo": (arrive, PLANNED["B"]), "Seoul": (PLANNED["B"], PLANNED["C"])}
@@ -414,7 +424,8 @@ def hotel_section(state, dates=None):
         for i, o in enumerate(h.get("top") or [h], 1):
             total = f", ${o['total']:,.0f} total" if o.get("total") else ""
             lines.append(f"{i}. ${o['rate']:,.0f}/night on {o.get('source', '?')}{total}\n"
-                         f"   {o['name']} ({o['kind']}, {o['rating']}, {o.get('area', place)})\n"
+                         f"   {o['name']} ({o['kind']}, {o['rating']}/5 from {o.get('reviews', '?')} reviews, "
+                         f"{o.get('area', place)})\n"
                          f"   {o['link']}")
     return "\n".join(lines)
 
