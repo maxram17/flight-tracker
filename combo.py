@@ -1,4 +1,4 @@
-# combo.py - Max's Japan/Korea flight tracker (flexible dates + GoWild gateways)
+﻿# combo.py - Max's Japan/Korea flight tracker (flexible dates + GoWild gateways)
 # Prices every way to build the trip from separate tickets, on every date in the
 # windows below, from Denver or from a gateway city reached on Frontier GoWild.
 # Ranks them all, logs to CSV, and sends Telegram alerts.
@@ -11,7 +11,7 @@
 #                  tracker_state.json (memory between checks)
 
 # ======================= SETTINGS (edit these) =======================
-TARGET = 1200                   # alert when the whole trip is at or under this
+TARGET = 1000                   # alert when the whole trip is at or under this
 FLEX_DAYS = 3                   # search this many days before AND after each planned date
 CHECK_EVERY_HOURS = 8           # only used when running on a PC (GitHub uses tracker.yml)
 SERPAPI_MONTHLY_SEARCHES = 1000 # your SerpApi plan: 250 free, 1000 Starter ($25), 5000 Developer ($75)
