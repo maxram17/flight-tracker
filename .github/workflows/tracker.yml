@@ -2,7 +2,7 @@
 
 on:
   schedule:
-    - cron: "17 */8 * * *"   # every 8 hours (times are UTC)
+    - cron: "17 */3 * * *"   # every 3 hours (times are UTC)
   workflow_dispatch:          # adds a "Run workflow" button
 
 permissions:
