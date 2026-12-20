@@ -1,0 +1,12 @@
+# secrets: never commit
+telegram.txt
+serpapi.txt
+*.key
+.env
+
+# Max's old scripts and files (not part of the tracker repo)
+tracker.py
+debug.py
+tracker.csv
+
+__pycache__/
