@@ -1,4 +1,4 @@
-﻿name: flight-tracker
+name: flight-tracker
 
 on:
   schedule:

@@ -1,4 +1,4 @@
-﻿# combo.py - Max's Japan/Korea flight tracker (flexible dates + GoWild gateways)
+# combo.py - Max's Japan/Korea flight tracker (flexible dates + GoWild gateways)
 # Prices every way to build the trip from separate tickets, on every date in the
 # windows below, from Denver or from a gateway city reached on Frontier GoWild.
 # Ranks them all, logs to CSV, and sends Telegram alerts.
