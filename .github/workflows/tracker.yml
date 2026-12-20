@@ -1,25 +1,22 @@
 name: flight-tracker
 
+# Daily cloud backup. The main price checks run on Max's PC (pc_run.py, every 6 hours).
+# This job: (1) alerts on Telegram if the PC hasn't checked in PC_STALE_HOURS,
+#           (2) does a cheap SerpApi price check (5 searches), (3) alerts if this job itself fails.
 on:
-  # PAUSED - remove the # on the next 2 lines to turn automatic runs back on
-  # schedule:
-  #   - cron: "17 */3 * * *"   # every 3 hours (times are UTC)
+  schedule:
+    - cron: "17 15 * * *"     # every day at 15:17 UTC (8:17 AM Denver)
   workflow_dispatch:          # adds a "Run workflow" button
-    inputs:
-      no_serpapi:
-        description: "Test run without SerpApi (saves searches)"
-        type: boolean
-        default: false
 
 permissions:
-  contents: write             # lets it save prices back to the repo
+  contents: write             # lets it save cloud_state.json back to the repo
 
 concurrency: tracker
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,18 +24,26 @@ jobs:
           python-version: "3.12"
       - name: Install fast-flights
         run: pip install fast-flights==3.1.0 typing_extensions
-      - name: Check prices
-        run: python combo.py --once
+      - name: Cloud check
+        run: python combo.py --cloud
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
-          SKIP_SERPAPI: ${{ inputs.no_serpapi }}
-      - name: Save prices
+      - name: Save
         if: always()
         run: |
           git config user.name "flight-tracker-bot"
           git config user.email "flight-tracker-bot@users.noreply.github.com"
-          git add -A
-          git commit -m "prices $(date -u +%Y-%m-%d_%H%M)" || echo "nothing new to save"
-          git push
+          git add cloud_state.json cloud_prices.csv || true
+          git commit -m "cloud check $(date -u +%Y-%m-%d)" || echo "nothing new to save"
+          for i in 1 2 3; do git pull --rebase origin main && git push && break; sleep 10; done
+      - name: Telegram alert if this job failed
+        if: failure()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+            --data-urlencode chat_id="${TELEGRAM_CHAT_ID}" \
+            --data-urlencode text="Flight tracker problem: the daily cloud check FAILED. Tell Claude to check GitHub Actions." > /dev/null

@@ -10,3 +10,6 @@ debug.py
 tracker.csv
 
 __pycache__/
+
+# PC run log
+pc_run.log

@@ -14,8 +14,11 @@
 TARGET = 1000                   # alert when the whole trip is at or under this
 FLEX_DAYS = 3                   # search this many days before AND after each planned date
 CHECK_EVERY_HOURS = 8           # only used when running on a PC (GitHub uses tracker.yml)
-SERPAPI_MONTHLY_SEARCHES = 1000 # your SerpApi plan: 250 free, 1000 Starter ($25), 5000 Developer ($75)
+SERPAPI_MONTHLY_SEARCHES = 250  # your SerpApi plan: 250 free, 1000 Starter ($25), 5000 Developer ($75)
+CLOUD_SEARCHES_PER_DAY = 5      # the daily cloud backup check uses this many (5 = one-way calendars)
 MULTI_TOP_DATES = 3             # multi-city tickets: price the cheapest-looking N date sets of each
+OPENJAW_TOP_DATES = 10          # Denver->Tokyo / Seoul->Denver open-jaw: cheapest-looking N date pairs (0 = all 49)
+PC_STALE_HOURS = 14             # cloud check alerts if the PC hasn't finished a run in this long
 
 GATEWAYS = ["LAX", "SFO", "SEA", "LAS"]  # cities to reach on GoWild ([] to turn this off)
 GOWILD_EACH_WAY = 120           # GoWild cost per flight incl. checked bag (~$240 round trip)
@@ -51,6 +54,8 @@ except ImportError:
     from fast_flights import FlightQuery, Passengers, create_query, get_flights
 
 STATE_FILE = "tracker_state.json"
+CLOUD_STATE_FILE = "cloud_state.json"
+PC_SERP_BUDGET = max(0, SERPAPI_MONTHLY_SEARCHES - 31 * CLOUD_SEARCHES_PER_DAY)  # what the PC may spend
 PAUSE = float(os.environ.get("FF_PAUSE") or 8)  # seconds between free searches, so Google doesn't block us
 SERPAPI_CALENDAR_BACKUP = False # SerpApi date calendars as backup when Google blocks (off: returned nothing, wasted searches)
 MULTI_MAX_AGE_DAYS = 10         # ignore saved multi-city prices older than this
@@ -58,8 +63,10 @@ HOME = "DEN"
 US_ENDS = [HOME] + [g for g in GATEWAYS if g != HOME]
 
 # "US" = Denver or a gateway. fast-flights: TYO/SEL for US legs, HND/ICN for Tokyo-Seoul (verified)
-PLACES = {"Tokyo": {"ff": "TYO", "ff_short": "HND", "serp": "HND,NRT"},
-          "Seoul": {"ff": "SEL", "ff_short": "ICN", "serp": "ICN,GMP"}}
+# SerpApi: "serp" = airport list (flights search), "serp_city" = Google city ID (calendar search,
+# which doesn't accept airport lists; Tokyo city ID verified Dec 20)
+PLACES = {"Tokyo": {"ff": "TYO", "ff_short": "HND", "serp": "HND,NRT", "serp_city": "/m/07dfk"},
+          "Seoul": {"ff": "SEL", "ff_short": "ICN", "serp": "ICN,GMP", "serp_city": "/m/0hsqf"}}
 ROUTE = {"A": ("US", "Tokyo"), "B": ("Tokyo", "Seoul"), "C": ("Seoul", "US"),
          "D": ("Seoul", "Tokyo"), "E": ("Tokyo", "US")}
 TRIPS = {"home from Seoul": ["A", "B", "C"], "home from Tokyo": ["A", "B", "D", "E"]}
@@ -84,8 +91,8 @@ def city(place, us):
 def code(place, other, us, src):
     if place == "US":
         return us
-    if src == "serp":
-        return PLACES[place]["serp"]
+    if src in ("serp", "serp_city"):
+        return PLACES[place][src]
     return PLACES[place]["ff"] if other == "US" else PLACES[place]["ff_short"]
 
 
@@ -193,10 +200,10 @@ def serp_key():
     return None
 
 
-def serp_get(params, key, state):
+def serp_get(params, key, state, budget=None):
     month = datetime.now().strftime("%Y-%m")
     usage = state.setdefault("serp_usage", {})
-    if usage.get(month, 0) >= SERPAPI_MONTHLY_SEARCHES:
+    if usage.get(month, 0) >= (PC_SERP_BUDGET if budget is None else budget):
         print("   SerpApi monthly limit reached, skipping")
         return None
     params = dict(params, currency="USD", hl="en", gl="us", api_key=key)
@@ -214,9 +221,9 @@ def serp_get(params, key, state):
     return data
 
 
-def serp_ends(l, u):
+def serp_ends(l, u, src="serp"):
     a, b = ROUTE[l]
-    return code(a, b, u, "serp"), code(b, a, u, "serp")
+    return code(a, b, u, src), code(b, a, u, src)
 
 
 def serp_ticket(t, key, state):
@@ -239,18 +246,19 @@ def serp_ticket(t, key, state):
     return min(ps) if ps else None
 
 
-def serp_calendar_oneway(leg, u, key, state):
-    # one search = prices for every date in the window (backup if fast-flights is blocked)
-    dep, arr = serp_ends(leg, u)
+def serp_calendar_oneway(leg, u, key, state, budget=None):
+    # one search = prices for every date in the window
+    dep, arr = serp_ends(leg, u, "serp_city")
     ds = leg_dates(leg)
     data = serp_get({"engine": "google_flights_calendar", "type": 2, "departure_id": dep,
-                     "arrival_id": arr, "date_range_start": ds[0], "date_range_end": ds[-1]}, key, state)
+                     "arrival_id": arr, "date_range_start": ds[0], "date_range_end": ds[-1]},
+                    key, state, budget)
     return {r["outbound_date"]: to_price(r["price"]) for r in (data or {}).get("prices") or []
             if r.get("outbound_date") in ds and to_price(r.get("price"))}
 
 
 def serp_calendar_rt(l1, l2, d1, u, key, state):
-    dep, arr = serp_ends(l1, u)
+    dep, arr = serp_ends(l1, u, "serp_city")
     rets = leg_dates(l2)
     data = serp_get({"engine": "google_flights_calendar", "type": 1, "fixed_outbound_date": "true",
                      "departure_id": dep, "arrival_id": arr,
@@ -263,7 +271,7 @@ def pace_ok(state, cost, last_name):
     # spread SerpApi searches over the rest of the month so the plan never runs out
     now = datetime.now()
     used = state.get("serp_usage", {}).get(now.strftime("%Y-%m"), 0)
-    remaining = SERPAPI_MONTHLY_SEARCHES * 0.95 - used
+    remaining = PC_SERP_BUDGET * 0.95 - used
     if remaining < cost:
         return False, None
     nxt = (now.replace(day=28) + timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0)
@@ -337,15 +345,18 @@ def pick_multi(multi, prices):
         groups.setdefault(tuple(l for l, _, _ in t), []).append(t)
     chosen = []
     for legs, ts in sorted(groups.items()):
-        if legs == ("A", "C"):          # the classic open-jaw: every date pair
-            chosen += sorted(ts)
-            continue
+        top = MULTI_TOP_DATES
+        if legs == ("A", "C"):          # the classic open-jaw gets more date pairs
+            if not OPENJAW_TOP_DATES:
+                chosen += sorted(ts)
+                continue
+            top = OPENJAW_TOP_DATES
         scored = []
         for t in ts:
             ows = [prices.get(((l, d, u),)) for l, d, u in t]
             if all(ows):
                 scored.append((sum(ows), t))
-        chosen += [t for _, t in sorted(scored)[:MULTI_TOP_DATES]]
+        chosen += [t for _, t in sorted(scored)[:top]]
     return chosen
 
 
@@ -379,6 +390,15 @@ def check(state, first_run):
             print(f"   ...{i}/{len(this_run)} done")
         time.sleep(PAUSE)
     print(f"Free searches: {n_ok} worked, {n_fail} failed, {len(this_run) - n_ok - n_fail} not tried.")
+    state["last_free_ok"] = n_ok
+    if n_ok < len(this_run) * 0.5:      # most free searches failed: tell Max once, until it recovers
+        if not state.get("blocked_sent"):
+            send(f"Flight tracker problem: only {n_ok} of {len(this_run)} free Google searches worked "
+                 f"(Google may be blocking). Prices may be stale until this is fixed.")
+            state["blocked_sent"] = True
+    elif state.get("blocked_sent"):
+        send(f"Flight tracker recovered: free searches working again ({n_ok} of {len(this_run)}).")
+        state["blocked_sent"] = False
 
     scache = state.setdefault("simple_cache", {})
     for t in this_run:
@@ -541,7 +561,95 @@ def log_and_alert(rows, n_found, state, first_run):
     save_state(state)
 
 
+def load_json(path):
+    try:
+        return json.load(open(path, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def cloud_check():
+    # Daily backup on GitHub: (1) alert if the PC tracker hasn't run, (2) cheap SerpApi price check
+    cs = load_json(CLOUD_STATE_FILE)
+    pc = load_json(STATE_FILE)
+    now = time.time()
+    print(f"\n=== Cloud check at {datetime.now():%b %d %I:%M %p} UTC ===")
+
+    last = pc.get("last_run")
+    hours = (now - last) / 3600 if last else None
+    print("PC tracker last ran:", f"{hours:.1f} h ago" if hours is not None else "never")
+    if hours is None or hours > PC_STALE_HOURS:
+        if cs.get("stale_sent_for", "not yet") != str(last):     # once per missed stretch
+            when = f"{hours:.0f} hours ago" if last else "ever"
+            send(f"Flight tracker problem: your PC hasn't finished a price check in {when}. "
+                 f"Is the PC shut down (not asleep), or did the task break?")
+            cs["stale_sent_for"] = str(last)
+    elif cs.get("stale_sent_for") is not None:
+        send("Flight tracker: PC checks are running again.")
+        cs["stale_sent_for"] = None
+
+    key = serp_key()
+    if not key:
+        print("No SerpApi key: skipping the price check.")
+    else:
+        ow = {}
+        for leg in "ABCDE":
+            u = HOME if leg in "ACE" else None
+            got = serp_calendar_oneway(leg, u, key, cs, budget=10 ** 6)
+            print(f"   {leg} {'->'.join(city(p, u) for p in ROUTE[leg])}: {len(got)} dates priced")
+            for d, p in got.items():
+                ow[(leg, d)] = p
+        best = None
+        for trip, legs, ds in date_sets():
+            vals = [ow.get((l, d)) for l, d in zip(legs, ds)]
+            if all(vals) and (best is None or sum(vals) < best[0]):
+                best = (sum(vals), trip, legs, ds, vals)
+        if not best:
+            print("SerpApi returned no usable prices.")
+            if not cs.get("serp_problem_sent"):
+                send("Flight tracker problem: the daily cloud price check got no prices from SerpApi.")
+                cs["serp_problem_sent"] = True
+        else:
+            cs["serp_problem_sent"] = False
+            tot, trip, legs, ds, vals = best
+            desc = " + ".join(f"{'->'.join(city(p, HOME) for p in ROUTE[l])} {nice(d)} ${v:,.0f}"
+                              for l, d, v in zip(legs, ds, vals))
+            print(f"Cheapest from Denver with one-way tickets: ${tot:,.0f} ({trip}): {desc}")
+            with open("cloud_prices.csv", "a", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow([datetime.now().isoformat(timespec="minutes"), round(tot), trip, desc])
+            pc_best = []
+            if os.path.exists("combos.csv"):
+                for r in csv.reader(open("combos.csv", encoding="utf-8", errors="replace")):
+                    try:
+                        pc_best.append(float(r[1]))
+                    except Exception:
+                        pass
+            low = min(pc_best + ([cs["best"]] if cs.get("best") else []), default=None)
+            if tot <= TARGET and (cs.get("last_alert") is None or tot < cs["last_alert"]):
+                send(f"FLIGHT ALERT (cloud check): whole trip ${tot:,.0f} (target ${TARGET:,})\n{desc}")
+                cs["last_alert"] = tot
+            elif low is not None and tot < low:
+                send(f"New low (cloud check): whole trip ${tot:,.0f} (was ${low:,.0f})\n{desc}")
+            cs["best"] = min(tot, cs.get("best") or tot)
+    cs["last_cloud_run"] = now
+    json.dump(cs, open(CLOUD_STATE_FILE, "w", encoding="utf-8"), indent=1)
+
+
+def keep_awake():
+    # Windows: don't let the PC fall back asleep in the middle of a check
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+        except Exception:
+            pass
+
+
 def main():
+    if "--cloud" in sys.argv:
+        cloud_check()
+        return
+    keep_awake()
     once = "--once" in sys.argv
     if not once:
         print("Flight tracker running. To stop: click in the terminal below and press Ctrl+C.")
@@ -551,15 +659,16 @@ def main():
         try:
             rows, n_found = check(state, first_run)
             log_and_alert(rows, n_found, state, first_run)
+            state["last_run"] = time.time()
             if state.get("crash_sent"):
                 state["crash_sent"] = False
-                save_state(state)
+            save_state(state)
         except KeyboardInterrupt:
             raise
         except Exception:
             traceback.print_exc()
             if not state.get("crash_sent"):
-                send("Flight tracker hit an error. Check GitHub Actions (or VS Code).")
+                send("Flight tracker hit an error on the PC. Tell Claude: the log is pc_run.log in the flights folder.")
                 state["crash_sent"] = True
                 save_state(state)
             if once:
