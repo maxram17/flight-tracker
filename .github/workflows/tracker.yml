@@ -5,6 +5,11 @@ on:
   # schedule:
   #   - cron: "17 */3 * * *"   # every 3 hours (times are UTC)
   workflow_dispatch:          # adds a "Run workflow" button
+    inputs:
+      no_serpapi:
+        description: "Test run without SerpApi (saves searches)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write             # lets it save prices back to the repo
@@ -28,6 +33,7 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          SKIP_SERPAPI: ${{ inputs.no_serpapi }}
       - name: Save prices
         if: always()
         run: |

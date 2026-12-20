@@ -51,7 +51,8 @@ except ImportError:
     from fast_flights import FlightQuery, Passengers, create_query, get_flights
 
 STATE_FILE = "tracker_state.json"
-PAUSE = 2                       # seconds between free searches, so Google doesn't block us
+PAUSE = float(os.environ.get("FF_PAUSE") or 8)  # seconds between free searches, so Google doesn't block us
+SERPAPI_CALENDAR_BACKUP = False # SerpApi date calendars as backup when Google blocks (off: returned nothing, wasted searches)
 MULTI_MAX_AGE_DAYS = 10         # ignore saved multi-city prices older than this
 HOME = "DEN"
 US_ENDS = [HOME] + [g for g in GATEWAYS if g != HOME]
@@ -182,6 +183,8 @@ def ff_search(t):
 
 # ---------------- SerpApi (paid) ----------------
 def serp_key():
+    if os.environ.get("SKIP_SERPAPI", "").strip().lower() == "true":
+        return None
     if os.environ.get("SERPAPI_KEY", "").strip():
         return os.environ["SERPAPI_KEY"].strip()
     if os.path.exists("serpapi.txt"):
@@ -360,12 +363,14 @@ def check(state, first_run):
     print(f"Dates +/-{FLEX_DAYS} days. Pricing {len(this_run)} one-way/round-trip tickets (free): "
           f"Denver{' + gateway ' + gw_now if gw_now else ''}...")
 
-    fails_in_row, blocked = 0, False
+    print(f"Waiting {PAUSE:g} s between searches.")
+    fails_in_row, blocked, n_ok, n_fail = 0, False, 0, 0
     for i, t in enumerate(this_run, 1):
         if blocked:
             break
         p = ff_search(t)
         prices[t] = p
+        n_ok, n_fail = n_ok + bool(p), n_fail + (not p)
         fails_in_row = 0 if p else fails_in_row + 1
         if fails_in_row >= 5:
             blocked = True
@@ -373,6 +378,7 @@ def check(state, first_run):
         if i % 25 == 0:
             print(f"   ...{i}/{len(this_run)} done")
         time.sleep(PAUSE)
+    print(f"Free searches: {n_ok} worked, {n_fail} failed, {len(this_run) - n_ok - n_fail} not tried.")
 
     scache = state.setdefault("simple_cache", {})
     for t in this_run:
@@ -380,7 +386,7 @@ def check(state, first_run):
             scache[tkey(t)] = [prices[t], time.time()]
     missing = [t for t in this_run if not prices.get(t)]
     use_fallback = False
-    if missing and key:
+    if missing and key and SERPAPI_CALENDAR_BACKUP:
         ow_groups = {(t[0][0], t[0][2]) for t in missing if len(t) == 1}
         rt_groups = {(t[0][0], t[1][0], t[0][1], t[0][2]) for t in missing if len(t) == 2}
         use_fallback, _ = pace_ok(state, len(ow_groups) + len(rt_groups), "fallback_last_time")
