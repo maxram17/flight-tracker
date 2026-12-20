@@ -27,8 +27,12 @@ def describe(label, html):
         print("   first 400 chars of text:", re.sub(r"<[^>]+>|\s+", " ", html or "")[:400])
 
 
+from primp import Client
 for i in range(2):
-    describe(f"plain request #{i+1}", fetch_flights_html(q))
+    c = Client(impersonate="chrome_145", impersonate_os="macos", referer=True, cookie_store=True)
+    r = c.get(url)
+    print(f"\n   plain request ended at: {str(r.url)[:160]} (status {r.status_code})")
+    describe(f"plain request #{i+1}", r.text)
     time.sleep(5)
 
 try:
@@ -38,8 +42,11 @@ try:
         page = b.new_page(locale="en-US", user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"))
-        for i in range(2):
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        urls = [url.replace("&curr=", "&curr=USD&gl=us"),
+                "https://www.google.com/travel/flights?q=Flights%20to%20TYO%20from%20DEN%20on%202027-04-20%20oneway&hl=en&gl=us&curr=USD"]
+        for i, u in enumerate(urls):
+            page.goto(u, wait_until="domcontentloaded", timeout=60000)
+            print(f"\n   asked for: {u[:120]}\n   ended at:  {page.url[:160]}")
             for label in ("Accept all", "I agree", "Reject all"):
                 btn = page.get_by_role("button", name=label)
                 if btn.count():
@@ -47,7 +54,11 @@ try:
                     btn.first.click()
                     page.wait_for_load_state("domcontentloaded")
                     break
-            page.wait_for_timeout(6000)
+            page.wait_for_timeout(15000)
+            print(f"   after wait: {page.url[:160]}")
+            page.screenshot(path=f"shot{i+1}.png", full_page=False)
+            body = page.inner_text("body")
+            print("   visible prices:", re.findall(r"\$\d[\d,]*", body)[:10])
             describe(f"headless browser #{i+1}", page.content())
             time.sleep(5)
         b.close()
