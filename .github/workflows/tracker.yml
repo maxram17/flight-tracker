@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install fast-flights
-        run: pip install fast-flights==3.1.0
+        run: pip install fast-flights==3.1.0 typing_extensions
       - name: Check prices
         run: python combo.py --once
         env:
