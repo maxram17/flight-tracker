@@ -23,13 +23,21 @@ PC_STALE_HOURS = 14             # cloud check alerts if the PC hasn't finished a
 CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N days (the PC watchdog runs daily)
 
 # Hotels (SerpApi Google Hotels, from the PC): nights follow the flight dates
-HOTEL_EVERY_DAYS = 7            # re-check hotel prices this often (4 SerpApi searches each time)
+HOTEL_SOURCE = "xotelo"         # "xotelo" (free, TripAdvisor data, no limit) or "serpapi" (Google Hotels, uses searches)
+HOTEL_EVERY_DAYS = 7            # re-check hotel prices this often
 HOTEL_MAX_PER_NIGHT = 150       # ignore places above this (USD per night)
-HOTEL_MIN_RATING = 4.0          # ignore places rated below this (Google rating, out of 5)
+HOTEL_MIN_RATING = 4.0          # ignore places rated below this (out of 5: TripAdvisor for xotelo, Google for serpapi)
 HOTEL_MIN_REVIEWS = 50          # ...or with fewer reviews than this (a 5.0 from 3 people means nothing)
 HOTEL_AREAS = {"Tokyo": ["Shinjuku, Tokyo", "Ikebukuro, Tokyo", "Ueno, Tokyo", "Akihabara, Tokyo"],
                "Seoul": ["Myeongdong, Seoul", "Hongdae, Seoul"]}  # all on main train lines
-HOTEL_STARS = "3,4,5"           # hotel classes to include (no hostels/capsules)
+HOTEL_STARS = "3,4,5"           # (serpapi) hotel classes to include (no hostels/capsules)
+# (xotelo) TripAdvisor city IDs, station points for the areas above (within HOTEL_RADIUS_KM), allowed place types
+XOTELO_CITY = {"Tokyo": "g298184", "Seoul": "g294197"}
+HOTEL_POINTS = {"Shinjuku": (35.6906, 139.7005), "Ikebukuro": (35.7295, 139.7109), "Ueno": (35.7138, 139.7770),
+                "Akihabara": (35.6984, 139.7731), "Myeongdong": (37.5636, 126.9827), "Hongdae": (37.5563, 126.9220)}
+HOTEL_RADIUS_KM = 1.5           # about a 20-minute walk from the station
+HOTEL_TYPES = {"Hotel": "hotel", "Boutique Hotel": "hotel", "Small Hotel": "hotel", "Specialty Hotel": "hotel",
+               "Limited Service Property": "hotel", "Condominium": "apartment"}
 HOTEL_SKIP_WORDS = ("hostel", "capsule", "dorm", "guesthouse", "guest house", "bunk", "goshiwon",
                     "shared bath", "shared toilet", "shared shower")
 HOTEL_SITES = ("booking.com", "agoda", "expedia", "hotels.com", "trip.com", "airbnb", "vrbo")  # preferred
@@ -49,7 +57,7 @@ PLANNED = {                     # planned date of each flight (the windows are +
 FLEX_OVERRIDE = {}              # e.g. {"A": 0} to lock the first flight's date
 # =====================================================================
 
-import csv, json, os, subprocess, sys, time, traceback
+import csv, json, math, os, subprocess, sys, time, traceback
 import urllib.parse, urllib.request
 from datetime import date, datetime, timedelta
 from itertools import combinations, product
@@ -366,6 +374,10 @@ def update_hotels(state, key):
     hotels = state.setdefault("hotels", {})
     if time.time() - state.get("hotel_last_time", 0) < HOTEL_EVERY_DAYS * 86400 - 3600:
         return
+    if HOTEL_SOURCE == "xotelo":
+        return update_hotels_xotelo(state)
+    if not key:
+        return
     n = sum(2 * len(a) for a in HOTEL_AREAS.values()) + 3 * len(HOTEL_AREAS)
     used = state.get("serp_usage", {}).get(datetime.now().strftime("%Y-%m"), 0)
     if used + n > PC_SERP_BUDGET:
@@ -399,6 +411,92 @@ def update_hotels(state, key):
         state["hotels_fresh"] = True    # send the weekly trip update after this check
 
 
+# ---------------- Hotels (Xotelo: free TripAdvisor data, per-site prices) ----------------
+def xotelo(path, **params):
+    url = "https://data.xotelo.com/api/" + path + "?" + urllib.parse.urlencode(params)
+    for attempt in (1, 2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (flight-tracker)"})
+            data = json.loads(urllib.request.urlopen(req, timeout=60).read().decode("utf-8"))
+            if data.get("error"):
+                print(f"   Xotelo said: {data['error']}")
+                return None
+            return data.get("result")
+        except Exception as e:
+            if attempt == 2:
+                print(f"   Xotelo failed ({type(e).__name__})")
+            time.sleep(3)
+    return None
+
+
+def km_between(a, b):
+    (la1, lo1), (la2, lo2) = a, b
+    x = math.sin(math.radians(la2 - la1) / 2) ** 2 + math.cos(math.radians(la1)) * math.cos(math.radians(la2)) \
+        * math.sin(math.radians(lo2 - lo1) / 2) ** 2
+    return 6371 * 2 * math.asin(math.sqrt(x))
+
+
+def update_hotels_xotelo(state, pages=8, max_rates=90):
+    print("Checking hotel prices (Xotelo, free)...")
+    arrive = (date.fromisoformat(PLANNED["A"]) + timedelta(days=1)).isoformat()
+    stays = {"Tokyo": (arrive, PLANNED["B"]), "Seoul": (PLANNED["B"], PLANNED["C"])}
+    nights = {p: (date.fromisoformat(b) - date.fromisoformat(a)).days for p, (a, b) in stays.items()}
+    hotels, worked = state.setdefault("hotels", {}), False
+    for place, (cin, cout) in stays.items():
+        areas = {a.split(",")[0]: HOTEL_POINTS[a.split(",")[0]] for a in HOTEL_AREAS[place]}
+        cands, seen = [], set()
+        for page in range(pages):               # best-value order, 100 per page
+            res = xotelo("list", location_key=XOTELO_CITY[place], limit=100, offset=100 * page, sort="best_value")
+            time.sleep(1)
+            if not res:
+                break
+            for h in res.get("list") or []:
+                rs, geo, name = h.get("review_summary") or {}, h.get("geo") or {}, h.get("name") or "?"
+                if h.get("key") in seen or h.get("accommodation_type") not in HOTEL_TYPES:
+                    continue
+                if (rs.get("rating") or 0) < HOTEL_MIN_RATING or (rs.get("count") or 0) < HOTEL_MIN_REVIEWS:
+                    continue
+                if any(w in name.lower() for w in HOTEL_SKIP_WORDS) or not geo.get("latitude"):
+                    continue
+                where = (geo["latitude"], geo["longitude"])
+                area, dist = min(((a, km_between(where, p)) for a, p in areas.items()), key=lambda x: x[1])
+                if dist <= HOTEL_RADIUS_KM:
+                    seen.add(h["key"])
+                    cands.append({"key": h["key"], "name": name, "rating": rs["rating"], "reviews": rs["count"],
+                                  "kind": HOTEL_TYPES[h["accommodation_type"]], "area": area,
+                                  "tripadvisor": h.get("url")})
+        print(f"   {place}: {len(cands)} well-reviewed places near {', '.join(areas)}; pricing up to {max_rates}")
+        priced = []
+        for c in cands[:max_rates]:
+            res = xotelo("rates", hotel_key=c["key"], chk_in=cin, chk_out=cout, adults=1, currency="USD")
+            time.sleep(1)
+            rates = [(r.get("rate"), r.get("name") or r.get("code")) for r in (res or {}).get("rates") or []
+                     if r.get("rate")]
+            if res is not None:
+                worked = True
+            if not rates:
+                continue                         # no site has a room on these dates
+            booking = [x for x in rates if "booking" in (x[1] or "").lower()]
+            good = [x for x in rates if any(w in (x[1] or "").lower() for w in HOTEL_SITES)]
+            rate, site = (booking or good or rates)[0] if booking else min(good or rates)
+            if rate > HOTEL_MAX_PER_NIGHT:
+                continue
+            link = booking_link(c["name"], place, cin, cout) if "booking" in site.lower() else c["tripadvisor"]
+            cheapest = min(rates)
+            priced.append(dict(c, rate=float(rate), source=site + " (before tax)", link=link,
+                               total=float(rate) * nights[place],
+                               note=(f"cheapest: ${cheapest[0]:,.0f} on {cheapest[1]}" if cheapest[0] < rate else "")))
+        priced.sort(key=lambda o: o["rate"])
+        for o in priced[:3]:
+            print(f"   {place}: ${o['rate']:,.0f}/night on {o['source']}  {o['name']} ({o['area']}, "
+                  f"{o['rating']}/5 from {o['reviews']})")
+        if priced:
+            hotels[place] = dict(priced[0], top=priced[:3], dates=[cin, cout], time=time.time())
+    if worked:
+        state["hotel_last_time"] = time.time()
+        state["hotels_fresh"] = True
+
+
 def booking_link(name, place, cin, cout):
     # fallback: Booking.com search in English, dates and 1 adult filled in
     return ("https://www.booking.com/searchresults.html?" + urllib.parse.urlencode(
@@ -423,7 +521,8 @@ def hotel_section(state, dates=None):
         lines.append(f"\n{place} top 3 (prices and links for {nice(cin)}-{nice(cout)}, {nights} nights, 1 adult):")
         for i, o in enumerate(h.get("top") or [h], 1):
             total = f", ${o['total']:,.0f} total" if o.get("total") else ""
-            lines.append(f"{i}. ${o['rate']:,.0f}/night on {o.get('source', '?')}{total}\n"
+            note = f" ({o['note']})" if o.get("note") else ""
+            lines.append(f"{i}. ${o['rate']:,.0f}/night on {o.get('source', '?')}{total}{note}\n"
                          f"   {o['name']} ({o['kind']}, {o['rating']}/5 from {o.get('reviews', '?')} reviews, "
                          f"{o.get('area', place)})\n"
                          f"   {o['link']}")
@@ -626,8 +725,7 @@ def check(state, first_run):
     print(f"Have prices for {got} of {len(all_simple)} one-way/round-trip tickets "
           f"(gateways not searched this time use saved prices).")
 
-    if key:
-        update_hotels(state, key)
+    update_hotels(state, key)
 
     cache = state.setdefault("multi_cache", {})
     if key and got:
