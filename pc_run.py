@@ -8,7 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 os.chdir(HERE)
 LOG = os.path.join(HERE, "pc_run.log")
 GIT = shutil.which("git") or r"C:\Program Files\Git\cmd\git.exe"
-FILES = ["prices.csv", "combos.csv", "tracker_state.json"]
+FILES = ["prices.csv", "combos.csv", "stays.csv", "tracker_state.json"]
 
 # trim the log so it never grows big
 try:
@@ -46,7 +46,7 @@ except Exception:
 git("add", *[f for f in FILES if os.path.exists(f)])
 if git("commit", "-m", f"PC prices {datetime.now():%Y-%m-%d %H:%M}"):
     for attempt in range(3):
-        if git("pull", "--rebase", "origin", "main") and git("push", "origin", "main"):
+        if git("pull", "--rebase", "--autostash", "origin", "main") and git("push", "origin", "main"):
             break
         time.sleep(20)
 print(f"######## done, exit {code} ########")

@@ -26,7 +26,8 @@ CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N d
 HOTEL_EVERY_DAYS = 7            # re-check hotel prices this often (4 SerpApi searches each time)
 HOTEL_MAX_PER_NIGHT = 150       # ignore places above this (USD per night)
 HOTEL_MIN_RATING = 4.0          # ignore places rated below this
-HOTEL_AREAS = {"Tokyo": "Shinjuku, Tokyo", "Seoul": "Myeongdong, Seoul"}  # central, near trains
+HOTEL_AREAS = {"Tokyo": ["Shinjuku, Tokyo", "Ikebukuro, Tokyo", "Ueno, Tokyo", "Akihabara, Tokyo"],
+               "Seoul": ["Myeongdong, Seoul", "Hongdae, Seoul"]}  # all on main train lines
 HOTEL_STARS = "3,4,5"           # hotel classes to include (no hostels/capsules)
 HOTEL_SKIP_WORDS = ("hostel", "capsule", "dorm", "guesthouse", "guest house", "bunk")
 
@@ -294,8 +295,8 @@ def pace_ok(state, cost, last_name):
 
 
 # ---------------- Hotels (SerpApi Google Hotels) ----------------
-def hotel_search(place, check_in, check_out, rentals, key, state):
-    p = {"engine": "google_hotels", "q": HOTEL_AREAS[place], "check_in_date": check_in,
+def hotel_search(place, area, check_in, check_out, rentals, key, state):
+    p = {"engine": "google_hotels", "q": area, "check_in_date": check_in,
          "check_out_date": check_out, "adults": 1, "sort_by": 3, "max_price": HOTEL_MAX_PER_NIGHT}
     if rentals:
         p["vacation_rentals"] = "true"
@@ -312,49 +313,84 @@ def hotel_search(place, check_in, check_out, rentals, key, state):
             continue
         if rate and rate <= HOTEL_MAX_PER_NIGHT and rating >= HOTEL_MIN_RATING:
             found.append({"rate": rate, "name": name, "rating": round(rating, 1),
-                          "kind": "apartment" if rentals else "hotel",
-                          "link": hotel_link(pr.get("link"), name, place)})
+                          "kind": "apartment" if rentals else "hotel", "area": area.split(",")[0],
+                          "token": pr.get("property_token"), "source": "Google (any site)",
+                          "link": booking_link(name, place, check_in, check_out)})
     found.sort(key=lambda o: o["rate"])
     n = len((data or {}).get("properties") or [])
-    print(f"   {place} {'apartments' if rentals else 'hotels'}: {n} results, {len(found)} fit, cheapest: "
+    print(f"   {area} {'apartments' if rentals else 'hotels'}: {n} results, {len(found)} fit, cheapest: "
           + (f"${found[0]['rate']:,.0f}/night {found[0]['name']} ({found[0]['rating']})" if found else "none"))
     return found, data is not None
 
 
-def hotel_link(link, name, place):
-    if link and "booking.com" in link:
-        link = link.split("?")[0]       # booking.com links work without their long tracking tail
-    return link or "https://www.google.com/travel/search?q=" + urllib.parse.quote(f"{name} {place}")
+def final_url(link):
+    # Google's price links redirect to the booking site's page (exact hotel, dates, room): keep that page
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    try:
+        urllib.request.build_opener(NoRedirect).open(
+            urllib.request.Request(link, headers={"User-Agent": "Mozilla/5.0"}), timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.headers.get("Location", "").startswith("http"):
+            return e.headers["Location"]
+    except Exception:
+        pass
+    return link
+
+
+def hotel_details(o, place, check_in, check_out, key, state):
+    # 1 search: each booking site's own price for these dates; use the cheapest site and its link
+    if not o.get("token"):
+        return o
+    data = serp_get({"engine": "google_hotels", "q": f"{o['name']}, {place}", "property_token": o["token"],
+                     "check_in_date": check_in, "check_out_date": check_out, "adults": 1}, key, state)
+    sites = []
+    for s in (data or {}).get("prices") or []:
+        r = to_price((s.get("rate_per_night") or {}).get("extracted_lowest"))
+        if r and s.get("link"):
+            sites.append((r, s))
+    if not sites:
+        return o
+    r, s = min(sites, key=lambda x: x[0])
+    total = to_price((s.get("total_rate") or {}).get("extracted_lowest"))
+    return dict(o, rate=r, total=total, source=s.get("source", "?"), link=final_url(s["link"]))
 
 
 def update_hotels(state, key):
     hotels = state.setdefault("hotels", {})
     if time.time() - state.get("hotel_last_time", 0) < HOTEL_EVERY_DAYS * 86400 - 3600:
         return
-    print("Checking hotel prices (SerpApi, 4 searches)...")
+    n = sum(2 * len(a) for a in HOTEL_AREAS.values()) + 3 * len(HOTEL_AREAS)
+    print(f"Checking hotel prices (SerpApi, about {n} searches)...")
     arrive = (date.fromisoformat(PLANNED["A"]) + timedelta(days=1)).isoformat()
     stays = {"Tokyo": (arrive, PLANNED["B"]), "Seoul": (PLANNED["B"], PLANNED["C"])}
     tried = False
     for place, (cin, cout) in stays.items():
         opts, seen = [], set()
-        for rentals in (False, True):
-            found, ok = hotel_search(place, cin, cout, rentals, key, state)
-            tried = tried or ok
-            opts += found
+        for area in HOTEL_AREAS[place]:
+            for rentals in (False, True):
+                found, ok = hotel_search(place, area, cin, cout, rentals, key, state)
+                tried = tried or ok
+                opts += found
         top = []
         for o in sorted(opts, key=lambda o: o["rate"]):
             if o["name"].lower() not in seen:
                 seen.add(o["name"].lower())
                 top.append(o)
+        # real per-site prices for the cheapest few (a site's price can differ from Google's "lowest")
+        top = sorted([hotel_details(o, place, cin, cout, key, state) for o in top[:3]], key=lambda o: o["rate"])
+        for o in top:
+            print(f"   {place}: ${o['rate']:,.0f}/night on {o['source']}  {o['name']} ({o['area']})")
         if top:
-            hotels[place] = dict(top[0], top=top[:3], dates=[cin, cout], time=time.time())
+            hotels[place] = dict(top[0], top=top, dates=[cin, cout], time=time.time())
     if tried:
         state["hotel_last_time"] = time.time()
         state["hotels_fresh"] = True    # send the weekly trip update after this check
 
 
 def booking_link(name, place, cin, cout):
-    # Booking.com in English, dates and 1 adult already filled in
+    # fallback: Booking.com search in English, dates and 1 adult filled in
     return ("https://www.booking.com/searchresults.html?" + urllib.parse.urlencode(
         {"ss": f"{name}, {place}", "checkin": cin, "checkout": cout, "group_adults": 1,
          "selected_currency": "USD", "lang": "en-us"}))
@@ -372,15 +408,14 @@ def stay_dates(trip, legs, ds):
 def hotel_section(state, dates=None):
     lines = []
     for place, h in state.get("hotels", {}).items():
-        stays = (dates or {}).get(place) or [tuple(h.get("dates") or (PLANNED["A"], PLANNED["B"]))]
-        stays = [s for s in stays if s[0] < s[1]] or stays
-        cin, cout = stays[0]
-        when = " and ".join(f"{nice(a)}-{nice(b)}" for a, b in stays)
-        lines.append(f"\n{place} top 3 (links set for {nice(cin)}-{nice(cout)}, 1 adult"
-                     + (f"; 2nd stay {when.split(' and ')[1]}" if len(stays) > 1 else "") + "):")
+        cin, cout = h.get("dates") or (PLANNED["A"], PLANNED["B"])
+        nights = (date.fromisoformat(cout) - date.fromisoformat(cin)).days
+        lines.append(f"\n{place} top 3 (prices and links for {nice(cin)}-{nice(cout)}, {nights} nights, 1 adult):")
         for i, o in enumerate(h.get("top") or [h], 1):
-            lines.append(f"{i}. ${o['rate']:,.0f}/night  {o['name']} ({o['kind']}, {o['rating']})\n"
-                         f"   {booking_link(o['name'], place, cin, cout)}")
+            total = f", ${o['total']:,.0f} total" if o.get("total") else ""
+            lines.append(f"{i}. ${o['rate']:,.0f}/night on {o.get('source', '?')}{total}\n"
+                         f"   {o['name']} ({o['kind']}, {o['rating']}, {o.get('area', place)})\n"
+                         f"   {o['link']}")
     return "\n".join(lines)
 
 
