@@ -1,0 +1,20 @@
+name: diag
+
+on:
+  workflow_dispatch:          # manual only: tests whether Google Flights is readable from GitHub
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          pip install fast-flights==3.1.0 typing_extensions playwright
+          python -m playwright install --with-deps chromium
+      - name: Test
+        run: python diag.py
