@@ -37,7 +37,12 @@ jobs:
           git config user.email "flight-tracker-bot@users.noreply.github.com"
           git add cloud_state.json cloud_prices.csv || true
           git commit -m "cloud check $(date -u +%Y-%m-%d)" || echo "nothing new to save"
-          for i in 1 2 3; do git pull --rebase origin main && git push && break; sleep 10; done
+          git checkout -- . && git clean -fd    # the cloud only saves its own two files
+          for i in 1 2 3; do
+            if git pull --rebase origin main && git push; then exit 0; fi
+            sleep 10
+          done
+          echo "Could not save to the repo"; exit 1
       - name: Telegram alert if this job failed
         if: failure()
         env:

@@ -208,7 +208,8 @@ def serp_get(params, key, state, budget=None):
         return None
     params = dict(params, currency="USD", hl="en", gl="us", api_key=key)
     usage[month] = usage.get(month, 0) + 1
-    save_state(state)
+    if budget is None:                  # PC run: save the count now (cloud saves its own file at the end)
+        save_state(state)
     try:
         url = "https://serpapi.com/search.json?" + urllib.parse.urlencode(params)
         data = json.loads(urllib.request.urlopen(url, timeout=120).read().decode("utf-8"))
