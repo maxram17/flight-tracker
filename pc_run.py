@@ -29,6 +29,26 @@ def git(*args):
     return r.returncode == 0
 
 
+def notify(msg):
+    # Telegram alert even if combo.py itself can't load
+    try:
+        import combo
+        combo.send(msg)
+        return
+    except Exception:
+        pass
+    try:
+        import json, urllib.request
+        token, chat = open(os.path.join(HERE, "telegram.txt"), encoding="utf-8-sig").read().split()[:2]
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                                     data=json.dumps({"chat_id": chat, "text": msg}).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=30)
+        print("   Telegram sent.")
+    except Exception as e:
+        print(f"   Telegram FAILED ({type(e).__name__})")
+
+
 git("pull", "--rebase", "--autostash", "origin", "main")
 
 os.environ.setdefault("FF_PAUSE", "3")      # home internet: Google is fine with a short pause
@@ -39,9 +59,10 @@ try:
     combo.main()
 except SystemExit as e:
     code = e.code or 0
-except Exception:
+except Exception:              # combo.py couldn't even start (its own errors alert from inside)
     traceback.print_exc()
     code = 1
+    notify("Flight tracker problem: the PC check couldn't start. Tell Claude (log: pc_run.log in the flights folder).")
 
 git("add", *[f for f in FILES if os.path.exists(f)])
 if git("commit", "-m", f"PC prices {datetime.now():%Y-%m-%d %H:%M}"):
@@ -49,5 +70,8 @@ if git("commit", "-m", f"PC prices {datetime.now():%Y-%m-%d %H:%M}"):
         if git("pull", "--rebase", "--autostash", "origin", "main") and git("push", "origin", "main"):
             break
         time.sleep(20)
+    else:
+        notify("Flight tracker problem: the PC check ran but couldn't save to GitHub, so the cloud "
+               "watchdog will think it didn't run. Tell Claude (log: pc_run.log).")
 print(f"######## done, exit {code} ########")
 sys.exit(code)

@@ -19,8 +19,9 @@ SERPAPI_MONTHLY_SEARCHES = 250  # your SerpApi plan: 250 free, 1000 Starter ($25
 CLOUD_SEARCHES_PER_DAY = 5      # the daily cloud backup check uses this many (5 = one-way calendars)
 MULTI_TOP_DATES = 3             # multi-city tickets: price the cheapest-looking N date sets of each
 OPENJAW_TOP_DATES = 10          # Denver->Tokyo / Seoul->Denver open-jaw: cheapest-looking N date pairs (0 = all 49)
-PC_STALE_HOURS = 14             # cloud check alerts if the PC hasn't finished a run in this long
-CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N days (the PC watchdog runs daily)
+PC_STALE_HOURS = 7              # cloud watchdog (every 6 h) alerts if the PC hasn't finished a run in this long
+PC_RUN_TIMES = ["00:30", "06:30", "12:30", "18:30"]  # when Task Scheduler runs the PC check (for "next check" in messages)
+CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N days (the PC watchdog runs every 6 h)
 
 # Hotels (SerpApi Google Hotels, from the PC): nights follow the flight dates
 HOTEL_SOURCE = "xotelo"         # "xotelo" (free, TripAdvisor data, no limit) or "serpapi" (Google Hotels, uses searches)
@@ -560,7 +561,8 @@ def stays_cost(trip, legs, ds, state):
 
 
 # ---------------- Telegram ----------------
-def send(msg):
+def send(msg, quiet=False):
+    # quiet=True: shows up in the chat without a sound (used for the routine 'check done' message)
     try:
         token = os.environ.get("TELEGRAM_TOKEN", "").strip()
         chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -574,7 +576,8 @@ def send(msg):
             cur += line[:3900] + "\n"
         parts.append(cur)
         for part in parts:
-            data = json.dumps({"chat_id": chat, "text": part, "disable_web_page_preview": True}).encode("utf-8")
+            data = json.dumps({"chat_id": chat, "text": part, "disable_web_page_preview": True,
+                               "disable_notification": quiet}).encode("utf-8")
             req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
                                          data=data, headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=30)
@@ -676,12 +679,11 @@ def check(state, first_run):
             print(f"   ...{i}/{len(this_run)} done")
         time.sleep(PAUSE)
     print(f"Free searches: {n_ok} worked, {n_fail} failed, {len(this_run) - n_ok - n_fail} not tried.")
-    state["last_free_ok"] = n_ok
-    if n_ok < len(this_run) * 0.5:      # most free searches failed: tell Max once, until it recovers
-        if not state.get("blocked_sent"):
-            send(f"Flight tracker problem: only {n_ok} of {len(this_run)} free Google searches worked "
-                 f"(Google may be blocking). Prices may be stale until this is fixed.")
-            state["blocked_sent"] = True
+    state["last_free_ok"], state["last_free_total"] = n_ok, len(this_run)
+    if n_ok < len(this_run) * 0.5:      # most free searches failed: tell Max every run until it recovers
+        send(f"Flight tracker problem: only {n_ok} of {len(this_run)} free Google searches worked "
+             f"(Google may be blocking). Prices may be stale until this is fixed. Tell Claude.")
+        state["blocked_sent"] = True
     elif state.get("blocked_sent"):
         send(f"Flight tracker recovered: free searches working again ({n_ok} of {len(this_run)}).")
         state["blocked_sent"] = False
@@ -880,9 +882,8 @@ def log_and_alert(rows, n_found, state, first_run, stay_rows=(), info=None):
         reasons.append("Weekly trip update (hotel prices refreshed).")
     if not rows:
         print("No complete combos this time.")
-        if not state.get("problem_sent"):
-            send("Flight tracker problem: no prices found this check. It will keep trying.")
-            state["problem_sent"] = True
+        send("Flight tracker problem: no prices found this check. Tell Claude (log: pc_run.log).")
+        state["problem_sent"] = True
         save_state(state)
         return
     state["problem_sent"] = False
@@ -920,7 +921,29 @@ def log_and_alert(rows, n_found, state, first_run, stay_rows=(), info=None):
         send("\n".join(reasons) + "\n\n" + trip_report(rows, n_found, state, stay_rows, info))
         if best <= TARGET:
             state["last_alert_price"] = best
+    else:       # nothing new: still say the check ran, quietly, so silence never means "broken"
+        hb = [f"Check done {datetime.now():%b %d %I:%M %p}: OK, no new low."]
+        if state.get("last_free_total"):
+            hb.append(f"Searches: {state['last_free_ok']} of {state['last_free_total']} worked.")
+        hb.append(f"Cheapest flights: ${best:,.0f}")
+        if info.get("tokyo_rt"):
+            hb.append(f"Tokyo round trip: ${info['tokyo_rt'][0]:,.0f}")
+        if stay_rows:
+            hb.append(f"Best with hotels: ${stay_rows[0][0]:,.0f}")
+        hb.append(f"Next check: {next_run_text()}")
+        send("\n".join(hb), quiet=True)
     save_state(state)
+
+
+def next_run_text():
+    now = datetime.now()
+    for day in (0, 1):
+        for t in PC_RUN_TIMES:
+            h, m = map(int, t.split(":"))
+            d = (now + timedelta(days=day)).replace(hour=h, minute=m, second=0, microsecond=0)
+            if d > now + timedelta(minutes=5):
+                return d.strftime("%I:%M %p").lstrip("0")
+    return "?"
 
 
 def load_json(path):
@@ -940,12 +963,11 @@ def cloud_check():
     last = pc.get("last_run")
     hours = (now - last) / 3600 if last else None
     print("PC tracker last ran:", f"{hours:.1f} h ago" if hours is not None else "never")
-    if hours is None or hours > PC_STALE_HOURS:
-        if cs.get("stale_sent_for", "not yet") != str(last):     # once per missed stretch
-            when = f"{hours:.0f} hours ago" if last else "ever"
-            send(f"Flight tracker problem: your PC hasn't finished a price check in {when}. "
-                 f"Is the PC shut down (not asleep), or did the task break?")
-            cs["stale_sent_for"] = str(last)
+    if hours is None or hours > PC_STALE_HOURS:                  # alert every watchdog run until it's back
+        when = f"{hours:.0f} hours" if last else "ever"
+        send(f"Flight tracker problem: the PC check hasn't run in {when} (it should run every 6 hours). "
+             f"Is the PC shut down or unplugged? Asleep is fine. Otherwise tell Claude.")
+        cs["stale_sent_for"] = str(last)
     elif cs.get("stale_sent_for") is not None:
         send("Flight tracker: PC checks are running again.")
         cs["stale_sent_for"] = None
@@ -962,6 +984,9 @@ def cloud_check():
         for leg in "ABCDE":
             u = HOME if leg in "ACE" else None
             got = serp_calendar_oneway(leg, u, key, cs, budget=10 ** 6)
+            if not got:                     # Google's calendar sometimes comes back empty: try once more
+                time.sleep(5)
+                got = serp_calendar_oneway(leg, u, key, cs, budget=10 ** 6)
             print(f"   {leg} {'->'.join(city(p, u) for p in ROUTE[leg])}: {len(got)} dates priced")
             for d, p in got.items():
                 ow[(leg, d)] = p
@@ -970,11 +995,13 @@ def cloud_check():
             vals = [ow.get((l, d)) for l, d in zip(legs, ds)]
             if all(vals) and (best is None or sum(vals) < best[0]):
                 best = (sum(vals), trip, legs, ds, vals)
-        if not best:
-            print("SerpApi returned no usable prices.")
-            if not cs.get("serp_problem_sent"):
-                send("Flight tracker problem: the daily cloud price check got no prices from SerpApi.")
-                cs["serp_problem_sent"] = True
+        if not ow:
+            print("SerpApi returned no prices at all.")
+            send("Flight tracker problem: the cloud backup price check got no prices from SerpApi "
+                 "(the PC checks are separate). Tell Claude.")
+            cs["serp_problem_sent"] = True
+        elif not best:      # some routes came back empty: the PC check is the main one, so just log it
+            print("Backup price check incomplete (a route had no calendar prices): no whole-trip total today.")
         else:
             cs["serp_problem_sent"] = False
             tot, trip, legs, ds, vals = best
@@ -1033,10 +1060,9 @@ def main():
             raise
         except Exception:
             traceback.print_exc()
-            if not state.get("crash_sent"):
-                send("Flight tracker hit an error on the PC. Tell Claude: the log is pc_run.log in the flights folder.")
-                state["crash_sent"] = True
-                save_state(state)
+            send("Flight tracker problem: the PC check crashed. Tell Claude (log: pc_run.log in the flights folder).")
+            state["crash_sent"] = True
+            save_state(state)
             if once:
                 sys.exit(1)
         first_run = False
