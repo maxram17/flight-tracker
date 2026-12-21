@@ -1,10 +1,11 @@
-# combo.py - Max's Japan/Korea flight tracker (flexible dates + GoWild gateways)
-# Prices every way to build the trip from separate tickets, on every date in the
-# windows below, from Denver or from a gateway city reached on Frontier GoWild.
-# Ranks them all, logs to CSV, and sends Telegram alerts.
+# combo.py - Max's Japan/Korea flight + hotel tracker (flexible dates + GoWild gateways)
+# Two trip options: "Tokyo first" (Tokyo -> Seoul) and "Seoul first" (Seoul -> Tokyo, a week earlier).
+# Prices every way to build each trip from separate tickets, on every date in the windows below,
+# from Denver or from a gateway city reached on Frontier GoWild, adds hotels, ranks them all,
+# logs to CSV, and sends Telegram messages (all-in price per option at the top).
 #
-# Runs on GitHub Actions every 8 hours (see .github/workflows/tracker.yml),
-# or on a PC with the Run button (it then loops by itself).
+# Runs on Max's PC every 6 hours (pc_run.py via Task Scheduler); GitHub Actions (tracker.yml)
+# is the cloud watchdog + backup price check.
 # Secrets: on GitHub they come from repository Secrets TELEGRAM_TOKEN, TELEGRAM_CHAT_ID,
 # SERPAPI_KEY. On a PC: telegram.txt (token line 1, chat ID line 2) and serpapi.txt (key).
 # Files it writes: prices.csv (top 50 combos each check), combos.csv (best per check),
@@ -16,9 +17,9 @@ TOKYO_RT_TARGET = 700           # separate alert: a round-trip ticket US<->Tokyo
 FLEX_DAYS = 2                   # search this many days before AND after each planned date
 CHECK_EVERY_HOURS = 8           # only used when running on a PC (GitHub uses tracker.yml)
 SERPAPI_MONTHLY_SEARCHES = 250  # your SerpApi plan: 250 free, 1000 Starter ($25), 5000 Developer ($75)
-CLOUD_SEARCHES_PER_DAY = 5      # the daily cloud backup check uses this many (5 = one-way calendars)
+CLOUD_SEARCHES_PER_DAY = 6      # the cloud backup price check uses this many (one-way calendars, 3 per option)
 MULTI_TOP_DATES = 3             # multi-city tickets: price the cheapest-looking N date sets of each
-OPENJAW_TOP_DATES = 10          # Denver->Tokyo / Seoul->Denver open-jaw: cheapest-looking N date pairs (0 = all 49)
+OPENJAW_TOP_DATES = 10          # into one city / home from the other on one ticket: cheapest-looking N date pairs
 PC_STALE_HOURS = 7              # cloud watchdog (every 6 h) alerts if the PC hasn't finished a run in this long
 PC_RUN_TIMES = ["00:30", "06:30", "12:30", "18:30"]  # when Task Scheduler runs the PC check (for "next check" in messages)
 CLOUD_PRICE_EVERY_DAYS = 2      # the cloud's SerpApi price check runs every N days (the PC watchdog runs every 6 h)
@@ -49,13 +50,22 @@ FLY_DAY_BEFORE = True           # fly to the gateway the day before the internat
 HOTEL_NIGHT = 0                 # staying with friends in every gateway city
 
 PLANNED = {                     # planned date of each flight (the windows are +/- FLEX_DAYS)
-    "A": "2027-04-05",          # Denver/gateway -> Tokyo (lands next day; climbing World Cup Tokyo Apr 9-11)
-    "B": "2027-04-14",          # Tokyo -> Seoul (earliest Apr 12, the day after the finals)
-    "C": "2027-04-21",          # Seoul -> Denver/gateway   (trips that fly home from Seoul)
-    "D": "2027-04-20",          # Seoul -> Tokyo            (trips that fly home from Tokyo)
-    "E": "2027-04-21",          # Tokyo -> Denver/gateway   (trips that fly home from Tokyo)
+    # Option 1, TOKYO FIRST (climbing World Cup Tokyo Apr 9-11):
+    "A": "2027-04-05",          # Denver/gateway -> Tokyo (lands next day)
+    "B": "2027-04-14",          # Tokyo -> Seoul
+    "C": "2027-04-21",          # Seoul -> Denver/gateway   (home from Seoul)
+    "D": "2027-04-20",          # Seoul -> Tokyo            (home from Tokyo)
+    "E": "2027-04-21",          # Tokyo -> Denver/gateway   (home from Tokyo)
+    # Option 2, SEOUL FIRST (a week earlier: a week in Seoul, then a week in Tokyo for the comp):
+    "F": "2027-03-28",          # Denver/gateway -> Seoul (lands next day)
+    "G": "2027-04-05",          # Seoul -> Tokyo
+    "H": "2027-04-12",          # Tokyo -> Denver/gateway   (home from Tokyo)
+    "I": "2027-04-12",          # Tokyo -> Seoul            (home from Seoul)
+    "J": "2027-04-14",          # Seoul -> Denver/gateway   (home from Seoul)
 }
 FLEX_OVERRIDE = {}              # e.g. {"A": 0} to lock the first flight's date
+LEG_EARLIEST = {"B": "2027-04-12", "H": "2027-04-12", "I": "2027-04-12"}  # leave Tokyo after the finals (Apr 11)
+LEG_LATEST = {"A": "2027-04-07", "G": "2027-04-08"}                         # be in Tokyo by Apr 8
 # =====================================================================
 
 import csv, json, math, os, subprocess, sys, time, traceback
@@ -92,8 +102,24 @@ US_ENDS = [HOME] + [g for g in GATEWAYS if g != HOME]
 PLACES = {"Tokyo": {"ff": "TYO", "ff_short": "HND", "serp": "HND,NRT", "serp_city": "/m/07dfk"},
           "Seoul": {"ff": "SEL", "ff_short": "ICN", "serp": "ICN,GMP", "serp_city": "/m/0hsqf"}}
 ROUTE = {"A": ("US", "Tokyo"), "B": ("Tokyo", "Seoul"), "C": ("Seoul", "US"),
-         "D": ("Seoul", "Tokyo"), "E": ("Tokyo", "US")}
-TRIPS = {"home from Seoul": ["A", "B", "C"], "home from Tokyo": ["A", "B", "D", "E"]}
+         "D": ("Seoul", "Tokyo"), "E": ("Tokyo", "US"),
+         "F": ("US", "Seoul"), "G": ("Seoul", "Tokyo"), "H": ("Tokyo", "US"),
+         "I": ("Tokyo", "Seoul"), "J": ("Seoul", "US")}
+TRIPS = {"Tokyo first, home from Seoul": ["A", "B", "C"],
+         "Tokyo first, home from Tokyo": ["A", "B", "D", "E"],
+         "Seoul first, home from Tokyo": ["F", "G", "H"],
+         "Seoul first, home from Seoul": ["F", "G", "I", "J"]}
+OPTIONS = ["Tokyo first", "Seoul first"]    # message order; each option's first trip is its main shape
+
+
+def option_of(trip):
+    return trip.split(",")[0]
+
+
+MAIN_TRIP = {o: next(t for t in TRIPS if option_of(t) == o) for o in OPTIONS}
+# legs that can share a round-trip ticket (same trip, reversed route)
+RT_PAIRS = sorted({(a, b) for legs in TRIPS.values() for i, a in enumerate(legs) for b in legs[i + 1:]
+                   if ROUTE[b] == ROUTE[a][::-1]})
 # a ticket is a tuple of flights; a flight is (leg, date, us) where us = US airport or None
 
 
@@ -101,7 +127,8 @@ TRIPS = {"home from Seoul": ["A", "B", "C"], "home from Tokyo": ["A", "B", "D", 
 def leg_dates(leg):
     d0 = date.fromisoformat(PLANNED[leg])
     f = FLEX_OVERRIDE.get(leg, FLEX_DAYS)
-    return [(d0 + timedelta(days=i)).isoformat() for i in range(-f, f + 1)]
+    ds = [(d0 + timedelta(days=i)).isoformat() for i in range(-f, f + 1)]
+    return [d for d in ds if LEG_EARLIEST.get(leg, d) <= d <= LEG_LATEST.get(leg, d)]
 
 
 def nice(d):
@@ -136,14 +163,9 @@ def ticket_name(t):
         return f"One-way {a}->{b} {nice(d0)}"
     if k == "round-trip":
         return f"Round trip {a}<->{b} {nice(d0)}-{nice(t[1][1])}"
-    parts, prev = [], None
-    for l, d, u in t:
-        x, y = (city(p, u) for p in ROUTE[l])
-        parts.append(f"{y} {nice(d)}" if prev == x else f"/ {x}->{y} {nice(d)}")
-        prev = y
-    s = "->".join(parts).replace("->/ ", " / ")
-    s = s[2:] if s.startswith("/ ") else s
-    return ("Open-jaw " if len(t) == 2 and " / " in s else "Multi-city ") + s
+    # several flights on ONE ticket (what airlines call open-jaw / multi-city): say it plainly
+    legs = [f"{'->'.join(city(p, u) for p in ROUTE[l])} {nice(d)}" for l, d, u in t]
+    return f"One ticket, {len(t)} flights: " + ", then ".join(legs)
 
 
 def tkey(t):
@@ -372,12 +394,15 @@ def hotel_details(o, place, check_in, check_out, key, state):
 
 
 def update_hotels(state, key):
-    hotels = state.setdefault("hotels", {})
-    if time.time() - state.get("hotel_last_time", 0) < HOTEL_EVERY_DAYS * 86400 - 3600:
-        return
+    stale = time.time() - state.get("hotel_last_time", 0) >= HOTEL_EVERY_DAYS * 86400 - 3600
     if HOTEL_SOURCE == "xotelo":
-        return update_hotels_xotelo(state)
-    if not key:
+        missing = set(OPTIONS) - set(state.get("hotel_opts", {}))   # e.g. a trip option was just added
+        if stale or (missing and time.time() - state.get("hotel_force_time", 0) > 12 * 3600):
+            state["hotel_force_time"] = time.time()
+            update_hotels_xotelo(state)
+        return
+    hotels = state.setdefault("hotel_opts", {}).setdefault(OPTIONS[0], {})   # (SerpApi: Tokyo first only)
+    if not stale or not key:
         return
     n = sum(2 * len(a) for a in HOTEL_AREAS.values()) + 3 * len(HOTEL_AREAS)
     used = state.get("serp_usage", {}).get(datetime.now().strftime("%Y-%m"), 0)
@@ -437,65 +462,76 @@ def km_between(a, b):
     return 6371 * 2 * math.asin(math.sqrt(x))
 
 
-def update_hotels_xotelo(state, pages=8, max_rates=90):
-    print("Checking hotel prices (Xotelo, free)...")
-    arrive = (date.fromisoformat(PLANNED["A"]) + timedelta(days=1)).isoformat()
-    stays = {"Tokyo": (arrive, PLANNED["B"]), "Seoul": (PLANNED["B"], PLANNED["C"])}
-    nights = {p: (date.fromisoformat(b) - date.fromisoformat(a)).days for p, (a, b) in stays.items()}
-    hotels, worked = state.setdefault("hotels", {}), False
-    for place, (cin, cout) in stays.items():
-        areas = {a.split(",")[0]: HOTEL_POINTS[a.split(",")[0]] for a in HOTEL_AREAS[place]}
-        cands, seen = [], set()
-        for page in range(pages):               # best-value order, 100 per page
-            res = xotelo("list", location_key=XOTELO_CITY[place], limit=100, offset=100 * page, sort="best_value")
-            time.sleep(1)
-            if not res:
-                break
-            for h in res.get("list") or []:
-                rs, geo, name = h.get("review_summary") or {}, h.get("geo") or {}, h.get("name") or "?"
-                if h.get("key") in seen or h.get("accommodation_type") not in HOTEL_TYPES:
-                    continue
-                if (rs.get("rating") or 0) < HOTEL_MIN_RATING or (rs.get("count") or 0) < HOTEL_MIN_REVIEWS:
-                    continue
-                if any(w in name.lower() for w in HOTEL_SKIP_WORDS) or not geo.get("latitude"):
-                    continue
-                where = (geo["latitude"], geo["longitude"])
-                area, dist = min(((a, km_between(where, p)) for a, p in areas.items()), key=lambda x: x[1])
-                if dist <= HOTEL_RADIUS_KM:
-                    seen.add(h["key"])
-                    cands.append({"key": h["key"], "name": name, "rating": rs["rating"], "reviews": rs["count"],
-                                  "kind": HOTEL_TYPES[h["accommodation_type"]], "area": area,
-                                  "tripadvisor": h.get("url")})
-        print(f"   {place}: {len(cands)} well-reviewed places near {', '.join(areas)}; pricing up to {max_rates}")
-        priced = []
-        for c in cands[:max_rates]:
-            res = xotelo("rates", hotel_key=c["key"], chk_in=cin, chk_out=cout, adults=1, currency="USD")
-            time.sleep(1)
-            rates = [(r.get("rate"), r.get("name") or r.get("code")) for r in (res or {}).get("rates") or []
-                     if r.get("rate")]
-            if res is not None:
-                worked = True
-            if not rates:
-                continue                         # no site has a room on these dates
-            booking = [x for x in rates if "booking" in (x[1] or "").lower()]
-            good = [x for x in rates if any(w in (x[1] or "").lower() for w in HOTEL_SITES)]
-            rate, site = (booking or good or rates)[0] if booking else min(good or rates)
-            if rate > HOTEL_MAX_PER_NIGHT:
+def xotelo_candidates(place, pages):
+    # well-reviewed hotels/apartments near the stations in HOTEL_AREAS, best-value order
+    areas = {a.split(",")[0]: HOTEL_POINTS[a.split(",")[0]] for a in HOTEL_AREAS[place]}
+    cands, seen = [], set()
+    for page in range(pages):                   # 100 per page
+        res = xotelo("list", location_key=XOTELO_CITY[place], limit=100, offset=100 * page, sort="best_value")
+        time.sleep(1)
+        if not res:
+            break
+        for h in res.get("list") or []:
+            rs, geo, name = h.get("review_summary") or {}, h.get("geo") or {}, h.get("name") or "?"
+            if h.get("key") in seen or h.get("accommodation_type") not in HOTEL_TYPES:
                 continue
-            link = booking_link(c["name"], place, cin, cout) if "booking" in site.lower() else c["tripadvisor"]
-            cheapest = min(rates)
-            priced.append(dict(c, rate=float(rate), source=site + " (before tax)", link=link,
-                               total=float(rate) * nights[place],
-                               note=(f"cheapest: ${cheapest[0]:,.0f} on {cheapest[1]}" if cheapest[0] < rate else "")))
-        priced.sort(key=lambda o: o["rate"])
-        for o in priced[:3]:
-            print(f"   {place}: ${o['rate']:,.0f}/night on {o['source']}  {o['name']} ({o['area']}, "
-                  f"{o['rating']}/5 from {o['reviews']})")
-        if priced:
-            hotels[place] = dict(priced[0], top=priced[:3], dates=[cin, cout], time=time.time())
+            if (rs.get("rating") or 0) < HOTEL_MIN_RATING or (rs.get("count") or 0) < HOTEL_MIN_REVIEWS:
+                continue
+            if any(w in name.lower() for w in HOTEL_SKIP_WORDS) or not geo.get("latitude"):
+                continue
+            where = (geo["latitude"], geo["longitude"])
+            area, dist = min(((a, km_between(where, p)) for a, p in areas.items()), key=lambda x: x[1])
+            if dist <= HOTEL_RADIUS_KM:
+                seen.add(h["key"])
+                cands.append({"key": h["key"], "name": name, "rating": rs["rating"], "reviews": rs["count"],
+                              "kind": HOTEL_TYPES[h["accommodation_type"]], "area": area,
+                              "tripadvisor": h.get("url")})
+    print(f"   {place}: {len(cands)} well-reviewed places near {', '.join(areas)}")
+    return cands
+
+
+def update_hotels_xotelo(state, pages=8, max_rates=90):
+    # each trip option has its own dates, so each gets its own hotel prices
+    print("Checking hotel prices (Xotelo, free)...")
+    opts, worked, cands_by_city = state.setdefault("hotel_opts", {}), False, {}
+    for opt in OPTIONS:
+        legs = TRIPS[MAIN_TRIP[opt]]
+        stays = {p: spans[0] for p, spans in stay_dates(legs, [PLANNED[l] for l in legs]).items()}
+        for place, (cin, cout) in stays.items():
+            if place not in cands_by_city:
+                cands_by_city[place] = xotelo_candidates(place, pages)
+            nights = (date.fromisoformat(cout) - date.fromisoformat(cin)).days
+            priced = []
+            for c in cands_by_city[place][:max_rates]:
+                res = xotelo("rates", hotel_key=c["key"], chk_in=cin, chk_out=cout, adults=1, currency="USD")
+                time.sleep(1)
+                rates = [(r.get("rate"), r.get("name") or r.get("code")) for r in (res or {}).get("rates") or []
+                         if r.get("rate")]
+                if res is not None:
+                    worked = True
+                if not rates:
+                    continue                     # no site has a room on these dates
+                booking = [x for x in rates if "booking" in (x[1] or "").lower()]
+                good = [x for x in rates if any(w in (x[1] or "").lower() for w in HOTEL_SITES)]
+                rate, site = booking[0] if booking else min(good or rates)
+                if rate > HOTEL_MAX_PER_NIGHT:
+                    continue
+                link = booking_link(c["name"], place, cin, cout) if "booking" in site.lower() else c["tripadvisor"]
+                cheapest = min(rates)
+                priced.append(dict(c, rate=float(rate), source=site, link=link, total=float(rate) * nights,
+                                   note=(f"cheapest: ${cheapest[0]:,.0f} on {cheapest[1]}"
+                                         if cheapest[0] < rate else "")))
+            priced.sort(key=lambda o: o["rate"])
+            for o in priced[:3]:
+                print(f"   {opt}, {place} {cin}..{cout}: ${o['rate']:,.0f}/night on {o['source']}  {o['name']} "
+                      f"({o['area']}, {o['rating']}/5 from {o['reviews']})")
+            if priced:
+                opts.setdefault(opt, {})[place] = dict(priced[0], top=priced[:3], dates=[cin, cout],
+                                                       time=time.time())
     if worked:
         state["hotel_last_time"] = time.time()
         state["hotels_fresh"] = True
+        state.pop("hotels", None)               # old single-option format
 
 
 def booking_link(name, place, cin, cout):
@@ -505,27 +541,34 @@ def booking_link(name, place, cin, cout):
          "selected_currency": "USD", "lang": "en-us"}))
 
 
-def stay_dates(trip, legs, ds):
-    # check-in/check-out per city from flight dates (US flights land in Tokyo the next day)
-    d = dict(zip(legs, ds))
-    arrive = (date.fromisoformat(d["A"]) + timedelta(days=1)).isoformat()
-    if trip == "home from Seoul":
-        return {"Tokyo": [(arrive, d["B"])], "Seoul": [(d["B"], d["C"])]}
-    return {"Tokyo": [(arrive, d["B"]), (d["D"], d["E"])], "Seoul": [(d["B"], d["D"])]}
+def stay_dates(legs, ds):
+    # check-in/check-out per city from the flight dates (flights from the US land the next day)
+    out = {}
+    for i, l in enumerate(legs[:-1]):
+        cin = date.fromisoformat(ds[i]) + timedelta(days=1 if ROUTE[l][0] == "US" else 0)
+        out.setdefault(ROUTE[l][1], []).append((cin.isoformat(), ds[i + 1]))
+    return out
 
 
-def hotel_section(state, dates=None):
+def hotels_for(state, opt):
+    h = state.get("hotel_opts", {}).get(opt)
+    if not h and opt == OPTIONS[0]:
+        h = state.get("hotels")                 # old format, until the next hotel check
+    return h or {}
+
+
+def hotel_section(h):
     lines = []
-    for place, h in state.get("hotels", {}).items():
-        cin, cout = h.get("dates") or (PLANNED["A"], PLANNED["B"])
-        nights = (date.fromisoformat(cout) - date.fromisoformat(cin)).days
-        lines.append(f"\n{place} top 3 (prices and links for {nice(cin)}-{nice(cout)}, {nights} nights, 1 adult):")
-        for i, o in enumerate(h.get("top") or [h], 1):
-            total = f", ${o['total']:,.0f} total" if o.get("total") else ""
-            note = f" ({o['note']})" if o.get("note") else ""
-            lines.append(f"{i}. ${o['rate']:,.0f}/night on {o.get('source', '?')}{total}{note}\n"
-                         f"   {o['name']} ({o['kind']}, {o['rating']}/5 from {o.get('reviews', '?')} reviews, "
-                         f"{o.get('area', place)})\n"
+    for place, x in h.items():
+        cin, cout = x.get("dates") or ("?", "?")
+        nights = (date.fromisoformat(cout) - date.fromisoformat(cin)).days if cin != "?" else "?"
+        lines.append(f"{place} top 3 (priced for {nice(cin)}-{nice(cout)}, {nights} nights):")
+        for i, o in enumerate(x.get("top") or [x], 1):
+            src = o.get("source", "?").replace(" (before tax)", "")
+            note = f"; {o['note']}" if o.get("note") else ""
+            kind = "apartment, " if o.get("kind") == "apartment" else ""
+            lines.append(f"{i}. ${o['rate']:,.0f}/night, {o['name']} ({kind}{o.get('area', place)}, "
+                         f"{o['rating']}/5 from {o.get('reviews', '?')} reviews) on {src}{note}\n"
                          f"   {o['link']}")
     return "\n".join(lines)
 
@@ -543,21 +586,16 @@ def ticket_link(t):
 
 
 def stays_cost(trip, legs, ds, state):
-    # nights per city from the flight dates; flights from the US land in Tokyo the next day
-    h = state.get("hotels", {})
-    if "Tokyo" not in h or "Seoul" not in h:
+    # nights per city follow the flight dates, at the option's cheapest saved nightly rate
+    h = hotels_for(state, option_of(trip))
+    nights = {}
+    for place, spans in stay_dates(legs, ds).items():
+        nights[place] = sum((date.fromisoformat(b) - date.fromisoformat(a)).days for a, b in spans)
+    if not nights or any(p not in h for p in nights):
         return None
-    d = {l: date.fromisoformat(x) for l, x in zip(legs, ds)}
-    tokyo = (d["B"] - d["A"]).days - 1
-    if trip == "home from Seoul":
-        seoul = (d["C"] - d["B"]).days
-    else:
-        seoul = (d["D"] - d["B"]).days
-        tokyo += (d["E"] - d["D"]).days
-    tr, sr = h["Tokyo"]["rate"], h["Seoul"]["rate"]
-    cost = tokyo * tr + seoul * sr
-    return cost, (f"Stays: Tokyo {tokyo} nights x ${tr:,.0f} + Seoul {seoul} nights x ${sr:,.0f} "
-                  f"= ${cost:,.0f}")
+    cost = sum(n * h[p]["rate"] for p, n in nights.items())
+    return cost, ("Hotels: " + " + ".join(f"{p} {n} nights x ${h[p]['rate']:,.0f}" for p, n in nights.items())
+                  + f" = ${cost:,.0f}")
 
 
 # ---------------- Telegram ----------------
@@ -588,7 +626,7 @@ def send(msg, quiet=False):
 
 # ---------------- what to search ----------------
 def us_of(l, uo, ub):
-    return uo if l == "A" else ub if l in ("C", "E") else None
+    return uo if ROUTE[l][0] == "US" else ub if ROUTE[l][1] == "US" else None
 
 
 def date_sets():
@@ -600,19 +638,15 @@ def date_sets():
 
 def simple_tickets(us_list):
     out = set()
-    for u in us_list:
-        for l in "ACE":
+    for l in ROUTE:
+        for u in (us_list if "US" in ROUTE[l] else [None]):
             for d in leg_dates(l):
                 out.add(((l, d, u),))
-        for d1, d2 in product(leg_dates("A"), leg_dates("E")):
-            if d1 < d2:
-                out.add((("A", d1, u), ("E", d2, u)))
-    for l in "BD":
-        for d in leg_dates(l):
-            out.add(((l, d, None),))
-    for d1, d2 in product(leg_dates("B"), leg_dates("D")):
-        if d1 < d2:
-            out.add((("B", d1, None), ("D", d2, None)))
+    for a, b in RT_PAIRS:
+        for u in (us_list if "US" in ROUTE[a] else [None]):
+            for d1, d2 in product(leg_dates(a), leg_dates(b)):
+                if d1 < d2:
+                    out.add(((a, d1, u), (b, d2, u)))
     return sorted(out, key=lambda t: (len(t), t[0][2] or "", t))
 
 
@@ -635,7 +669,7 @@ def pick_multi(multi, prices):
     chosen = []
     for legs, ts in sorted(groups.items()):
         top = MULTI_TOP_DATES
-        if legs == ("A", "C"):          # the classic open-jaw gets more date pairs
+        if len(legs) == 2 and ROUTE[legs[0]][0] == "US" and ROUTE[legs[1]][1] == "US":  # in one city, home from the other
             if not OPENJAW_TOP_DATES:
                 chosen += sorted(ts)
                 continue
@@ -663,9 +697,15 @@ def check(state, first_run):
     print(f"Dates +/-{FLEX_DAYS} days. Pricing {len(this_run)} one-way/round-trip tickets (free): "
           f"Denver{' + gateway ' + gw_now if gw_now else ''}...")
 
-    print(f"Waiting {PAUSE:g} s between searches.")
+    def sig(t):
+        return tuple((ROUTE[l], d, u) for l, d, u in t)
+    uniq = {}
+    for t in this_run:
+        uniq.setdefault(sig(t), t)
+    to_search = list(uniq.values())
+    print(f"Waiting {PAUSE:g} s between searches ({len(to_search)} different searches).")
     fails_in_row, blocked, n_ok, n_fail = 0, False, 0, 0
-    for i, t in enumerate(this_run, 1):
+    for i, t in enumerate(to_search, 1):
         if blocked:
             break
         p = ff_search(t)
@@ -676,16 +716,20 @@ def check(state, first_run):
             blocked = True
             print("   fast-flights keeps failing (Google may be blocking it).")
         if i % 25 == 0:
-            print(f"   ...{i}/{len(this_run)} done")
+            print(f"   ...{i}/{len(to_search)} done")
         time.sleep(PAUSE)
-    print(f"Free searches: {n_ok} worked, {n_fail} failed, {len(this_run) - n_ok - n_fail} not tried.")
-    state["last_free_ok"], state["last_free_total"] = n_ok, len(this_run)
-    if n_ok < len(this_run) * 0.5:      # most free searches failed: tell Max every run until it recovers
-        send(f"Flight tracker problem: only {n_ok} of {len(this_run)} free Google searches worked "
+    for t in this_run:
+        if t not in prices:
+            prices[t] = prices.get(uniq[sig(t)])
+    n_all = len(to_search)
+    print(f"Free searches: {n_ok} worked, {n_fail} failed, {n_all - n_ok - n_fail} not tried.")
+    state["last_free_ok"], state["last_free_total"] = n_ok, n_all
+    if n_ok < n_all * 0.5:              # most free searches failed: tell Max every run until it recovers
+        send(f"Flight tracker problem: only {n_ok} of {n_all} free Google searches worked "
              f"(Google may be blocking). Prices may be stale until this is fixed. Tell Claude.")
         state["blocked_sent"] = True
     elif state.get("blocked_sent"):
-        send(f"Flight tracker recovered: free searches working again ({n_ok} of {len(this_run)}).")
+        send(f"Flight tracker recovered: free searches working again ({n_ok} of {n_all}).")
         state["blocked_sent"] = False
 
     scache = state.setdefault("simple_cache", {})
@@ -793,37 +837,59 @@ def check(state, first_run):
             detail.append(f"GoWild {ub}->Denver {nice(ds[-1])} ~${GOWILD_EACH_WAY}")
         return " + ".join(names) + f" ({trip})", " | ".join(detail)
 
-    def links(s, trip, legs, ds, uo, ub, pi):
-        ts = [tuple((l, ds[legs.index(l)], us_of(l, uo, ub)) for l in g) for g in PARTS[trip][pi]]
-        out = [f"- {ticket_name(t)}: {ticket_link(t)}" for t in ts]
-        if uo != HOME or ub != HOME:
-            out.append("- GoWild flights: book on flyfrontier.com (GoWild seats open about a day before)")
+    def flights_block(s, trip, legs, ds, uo, ub, pi):
+        # one line per ticket with its price, and its Google Flights link under it
+        out = []
+        if uo != HOME:
+            dA = (date.fromisoformat(ds[0]) - timedelta(days=1 if FLY_DAY_BEFORE else 0)).isoformat()
+            out.append(f"- GoWild Denver->{uo} {nice(dA)}: ~${GOWILD_EACH_WAY} (flyfrontier.com, seats open ~1 day before)")
+        for g in PARTS[trip][pi]:
+            t = tuple((l, ds[legs.index(l)], us_of(l, uo, ub)) for l in g)
+            out.append(f"- {ticket_name(t)}: ${price_of(t):,.0f}\n  {ticket_link(t) or ''}")
+        if ub != HOME:
+            out.append(f"- GoWild {ub}->Denver {nice(ds[-1])}: ~${GOWILD_EACH_WAY}")
         return "\n".join(out)
 
-    rows = [(r[0], *describe(*r)) for r in found[:50]]
-    info = {"flight_links": links(*found[0]) if found else ""}
+    def span(s, trip, legs, ds, uo, ub, pi):
+        start = ds[0] if uo == HOME else \
+            (date.fromisoformat(ds[0]) - timedelta(days=1 if FLY_DAY_BEFORE else 0)).isoformat()
+        return f"{nice(start)}-{nice(ds[-1])}"
 
-    # flights + stays: nights in each city follow the flight dates, at the cheapest saved nightly rate
-    with_stays = []
+    rows = [(r[0], *describe(*r)) for r in found[:50]]
+    info = {}
+
+    # flights + hotels: nights in each city follow the flight dates, at the option's cheapest nightly rate
+    with_stays, sc = [], {}
     for r in found:
-        st = stays_cost(r[1], r[2], r[3], state)
-        if st:
-            with_stays.append((r[0] + st[0], st[0], st[1], r))
+        k = (r[1], r[3])
+        if k not in sc:
+            sc[k] = stays_cost(r[1], r[2], r[3], state)
+        if sc[k]:
+            with_stays.append((r[0] + sc[k][0], sc[k][0], sc[k][1], r))
     with_stays.sort(key=lambda x: x[0])
-    stay_rows = []
-    for tot, stay, sdesc, r in with_stays[:10]:
-        label, detail = describe(*r)
-        stay_rows.append((tot, r[0], stay, label, detail + " | " + sdesc))
-    if with_stays:
-        r = with_stays[0][3]
-        info["stay_links"] = links(*r)
-        info["stay_dates"] = stay_dates(r[1], r[2], r[3])
+
+    # best per trip option: cheapest all-in (flights + hotels) and cheapest flights alone
+    opts, stay_rows = {}, []
+    for o in OPTIONS:
+        fo = next((r for r in found if option_of(r[1]) == o), None)
+        if not fo:
+            continue
+        d = {"fl_total": fo[0], "fl_span": span(*fo), "fl_label": describe(*fo)[0], "fl_flights": flights_block(*fo)}
+        wo = next((x for x in with_stays if option_of(x[3][1]) == o), None)
+        if wo:
+            tot, stay, sdesc, r = wo
+            label, detail = describe(*r)
+            d.update(allin=tot, allin_fl=r[0], allin_stay=stay, allin_span=span(*r), allin_hotels=sdesc,
+                     allin_flights=flights_block(*r), allin_label=label)
+            stay_rows.append((tot, r[0], stay, label, detail + " | " + sdesc))
+        opts[o] = d
+    info["options"] = opts
 
     # cheapest round-trip ticket US<->Tokyo (Denver or any gateway), ticket price only
     rts = [(p, t) for t, p in prices.items() if p and len(t) == 2 and kind_of(t) == "round-trip"
            and t[0][0] == "A" and t[1][0] == "E"]
     if rts:
-        p, t = min(rts)
+        p, t = min(rts, key=lambda x: x[0])
         info["tokyo_rt"] = (p, ticket_name(t), ticket_link(t), t[0][2])
         print(f"\nCheapest Tokyo round trip: ${p:,.0f}  {ticket_name(t)}")
 
@@ -831,36 +897,53 @@ def check(state, first_run):
     print(f"\nRanked {len(found):,} of {total_n:,} possible combos ({mins:.0f} min). Top 10:")
     for i, (tot, label, _) in enumerate(rows[:10], 1):
         print(f"{i:2d}. ${tot:,.0f}  {label}")
-    if stay_rows:
-        print("\nTop 5 with hotels (flights + stays):")
-        for i, (tot, fl, stay, label, _) in enumerate(stay_rows[:5], 1):
-            print(f"{i:2d}. ${tot:,.0f} = flights ${fl:,.0f} + stays ${stay:,.0f}  {label}")
+    print("\nBest all-in per option (flights + hotels):")
+    for o, d in opts.items():
+        if d.get("allin"):
+            print(f"   {o}: ${d['allin']:,.0f} = flights ${d['allin_fl']:,.0f} + hotels ${d['allin_stay']:,.0f}"
+                  f"  ({d['allin_span']})  {d['allin_label']}")
+        print(f"   {o}: cheapest flights alone ${d['fl_total']:,.0f} ({d['fl_span']})")
     save_state(state)
     return rows, len(found), stay_rows, info
 
 
-def trip_report(rows, n_found, state, stay_rows, info):
-    # the message body: cheapest flights + links, top 3 places per city + links, best with stays
-    best, label, detail = rows[0]
+def summary_lines(info):
+    # the top of every message: one all-in price per trip option
     out = []
+    for i, o in enumerate(OPTIONS, 1):
+        d = info.get("options", {}).get(o)
+        if not d:
+            out.append(f"{i}. {o}: no complete price yet")
+        elif d.get("allin"):
+            out.append(f"{i}. {o}, {d['allin_span']}: ${d['allin']:,.0f} "
+                       f"(flights ${d['allin_fl']:,.0f} + hotels ${d['allin_stay']:,.0f})")
+        else:
+            out.append(f"{i}. {o}, {d['fl_span']}: flights ${d['fl_total']:,.0f} (hotels not priced yet)")
+    return out
+
+
+def trip_report(state, info):
+    out = ["ALL-IN, 1 person (flights + hotels before tax):"] + summary_lines(info)
+    for i, o in enumerate(OPTIONS, 1):
+        d = info.get("options", {}).get(o)
+        if not d:
+            continue
+        out.append(f"\n===== {i}. {o.upper()} =====")
+        if d.get("allin"):
+            out.append(f"Best all-in: ${d['allin']:,.0f}, {d['allin_span']}")
+            out.append(f"Flights ${d['allin_fl']:,.0f}:\n{d['allin_flights']}")
+            out.append(f"{d['allin_hotels']}. Your options:")
+            out.append(hotel_section(hotels_for(state, o)))
+            if d["fl_total"] < d["allin_fl"] - 1:
+                out.append(f"(Cheapest flights alone: ${d['fl_total']:,.0f}, {d['fl_span']}, "
+                           f"but more expensive once hotels are added.)")
+        else:
+            out.append(f"Cheapest flights: ${d['fl_total']:,.0f}, {d['fl_span']}\n{d['fl_flights']}")
     if info.get("tokyo_rt"):
         p, name, link, u = info["tokyo_rt"]
-        out.append(f"TOKYO ROUND TRIP: cheapest ${p:,.0f} (target ${TOKYO_RT_TARGET:,})\n- {name}"
+        out.append(f"\nTOKYO ROUND-TRIP TICKET ALONE: ${p:,.0f} (alert at ${TOKYO_RT_TARGET:,})\n- {name}"
                    + (f" (+ GoWild Denver<->{u} ~${2 * GOWILD_EACH_WAY})" if u != HOME else "")
-                   + f"\n{link}\n")
-    out += [f"FLIGHTS, WHOLE TRIP: cheapest ${best:,.0f}", "\n".join("- " + d for d in detail.split(" | ")),
-            "Book / look:", info.get("flight_links", "")]
-    if state.get("hotels"):
-        out.append("\nPLACES TO STAY (cheapest, 4.0+ rated, up to $" + f"{HOTEL_MAX_PER_NIGHT}/night):"
-                   + hotel_section(state, info.get("stay_dates")))
-    if stay_rows:
-        tot, fl, stay, slabel, sdetail = stay_rows[0]
-        out.append(f"\nBEST WHOLE TRIP WITH STAYS: ${tot:,.0f} (flights ${fl:,.0f} + stays ${stay:,.0f})\n"
-                   + "\n".join("- " + d for d in sdetail.split(" | ")))
-        if info.get("stay_links") and info.get("stay_links") != info.get("flight_links"):
-            out.append("Book / look:\n" + info["stay_links"])
-    out.append(f"\nTop 3 flight combos of {n_found:,}:\n"
-               + "\n".join(f"{i}. ${t:,.0f}  {l}" for i, (t, l, _) in enumerate(rows[:3], 1)))
+                   + f"\n  {link}")
     return "\n".join(out)
 
 
@@ -868,18 +951,6 @@ def log_and_alert(rows, n_found, state, first_run, stay_rows=(), info=None):
     now = datetime.now().isoformat(timespec="minutes")
     info = info or {}
     reasons = []
-    if stay_rows:
-        tot, fl, stay, label, detail = stay_rows[0]
-        with open("stays.csv", "a", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow([now, round(tot), round(fl), round(stay), label, detail])
-        prev_best = state.get("best_with_stays")
-        if prev_best is None:
-            reasons.append("Hotel tracking is on.")
-        elif tot < prev_best - 1:
-            reasons.append(f"New low with stays: ${tot:,.0f} (was ${prev_best:,.0f})")
-        state["best_with_stays"] = min(tot, prev_best if prev_best is not None else tot)
-    if state.pop("hotels_fresh", False):
-        reasons.append("Weekly trip update (hotel prices refreshed).")
     if not rows:
         print("No complete combos this time.")
         send("Flight tracker problem: no prices found this check. Tell Claude (log: pc_run.log).")
@@ -892,7 +963,6 @@ def log_and_alert(rows, n_found, state, first_run, stay_rows=(), info=None):
         w = csv.writer(f)
         for rank, (tot, label, detail) in enumerate(rows, 1):
             w.writerow([now, rank, round(tot), label, detail])
-
     prev = []
     if os.path.exists("combos.csv"):
         for r in csv.reader(open("combos.csv", encoding="utf-8", errors="replace")):
@@ -903,33 +973,52 @@ def log_and_alert(rows, n_found, state, first_run, stay_rows=(), info=None):
     best, label, detail = rows[0]
     with open("combos.csv", "a", newline="", encoding="utf-8") as f:
         csv.writer(f).writerow([now, round(best), label])
+    with open("stays.csv", "a", newline="", encoding="utf-8") as f:
+        for tot, fl, stay, slabel, sdetail in stay_rows:
+            csv.writer(f).writerow([now, round(tot), round(fl), round(stay), slabel, sdetail])
 
+    # new lows, per trip option (flights alone, and all-in with hotels)
+    lows_f, lows_a = state.setdefault("opt_low_flights", {}), state.setdefault("opt_low_allin", {})
+    if OPTIONS[0] not in lows_f and prev:       # history from before there were two options
+        lows_f[OPTIONS[0]] = min(prev)
+    if OPTIONS[0] not in lows_a and state.get("best_with_stays"):
+        lows_a[OPTIONS[0]] = state["best_with_stays"]
+    new_opts = []
+    for o, d in info.get("options", {}).items():
+        fl, al = d["fl_total"], d.get("allin")
+        if o not in lows_f:
+            new_opts.append(o)
+        elif fl < lows_f[o] - 1:
+            reasons.append(f"New low, {o}: flights ${fl:,.0f} (was ${lows_f[o]:,.0f})")
+        if al and o in lows_a and al < lows_a[o] - 1:
+            reasons.append(f"New low, {o}: all-in ${al:,.0f} (was ${lows_a[o]:,.0f})")
+        lows_f[o] = min(fl, lows_f.get(o, fl))
+        if al:
+            lows_a[o] = min(al, lows_a.get(o, al))
+    if new_opts:
+        reasons.append("Now also pricing: " + ", ".join(new_opts) + ".")
+    if state.pop("hotels_fresh", False):
+        reasons.append("Weekly trip update (hotel prices refreshed).")
     if info.get("tokyo_rt"):
-        p, name, link, u = info["tokyo_rt"]
+        p = info["tokyo_rt"][0]
         last_rt = state.get("last_tokyo_rt_alert")
         if p <= TOKYO_RT_TARGET and (last_rt is None or p < last_rt):
-            reasons.insert(0, f"TOKYO ROUND TRIP ALERT: ${p:,.0f} (target ${TOKYO_RT_TARGET:,}): {name}")
+            reasons.insert(0, f"TOKYO ROUND TRIP ALERT: ${p:,.0f} (target ${TOKYO_RT_TARGET:,})")
             state["last_tokyo_rt_alert"] = p
     last_alert = state.get("last_alert_price")
     if best <= TARGET and (last_alert is None or best < last_alert):
-        reasons.insert(0, f"FLIGHT ALERT: flights ${best:,.0f} (target ${TARGET:,})")
-    elif prev and best < min(prev):
-        reasons.insert(0, f"New low: flights ${best:,.0f} (was ${min(prev):,.0f})")
-    elif first_run and not reasons:
-        reasons.append(f"Flight tracker running. Cheapest flights now: ${best:,.0f} (target ${TARGET:,})")
+        reasons.insert(0, f"FLIGHT ALERT: flights ${best:,.0f} (target ${TARGET:,}), {label}")
+        state["last_alert_price"] = best
+    if first_run and not reasons:
+        reasons.append("Flight tracker running.")
     if reasons:
-        send("\n".join(reasons) + "\n\n" + trip_report(rows, n_found, state, stay_rows, info))
-        if best <= TARGET:
-            state["last_alert_price"] = best
+        send("\n".join(reasons) + "\n\n" + trip_report(state, info))
     else:       # nothing new: still say the check ran, quietly, so silence never means "broken"
-        hb = [f"Check done {datetime.now():%b %d %I:%M %p}: OK, no new low."]
+        hb = [f"Check done {datetime.now():%b %d %I:%M %p}: OK, nothing changed."] + summary_lines(info)
+        if info.get("tokyo_rt"):
+            hb.append(f"Tokyo round-trip ticket alone: ${info['tokyo_rt'][0]:,.0f}")
         if state.get("last_free_total"):
             hb.append(f"Searches: {state['last_free_ok']} of {state['last_free_total']} worked.")
-        hb.append(f"Cheapest flights: ${best:,.0f}")
-        if info.get("tokyo_rt"):
-            hb.append(f"Tokyo round trip: ${info['tokyo_rt'][0]:,.0f}")
-        if stay_rows:
-            hb.append(f"Best with hotels: ${stay_rows[0][0]:,.0f}")
         hb.append(f"Next check: {next_run_text()}")
         send("\n".join(hb), quiet=True)
     save_state(state)
@@ -981,8 +1070,8 @@ def cloud_check():
     else:
         cs["last_price_check"] = now
         ow = {}
-        for leg in "ABCDE":
-            u = HOME if leg in "ACE" else None
+        for leg in [l for o in OPTIONS for l in TRIPS[MAIN_TRIP[o]]]:   # one-ways of each option's main trip
+            u = us_of(leg, HOME, HOME)
             got = serp_calendar_oneway(leg, u, key, cs, budget=10 ** 6)
             if not got:                     # Google's calendar sometimes comes back empty: try once more
                 time.sleep(5)
