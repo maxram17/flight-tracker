@@ -49,6 +49,21 @@ def notify(msg):
         print(f"   Telegram FAILED ({type(e).__name__})")
 
 
+def stay_awake():
+    # Keep Windows from sleeping in the middle of a run. Re-asked every 30 s, because the request
+    # is lost if the PC sleeps anyway (e.g. someone presses Sleep) and wakes up again (Dec 21).
+    import ctypes, threading
+    def loop():
+        while True:
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+            except Exception:
+                pass
+            time.sleep(30)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+stay_awake()
 git("pull", "--rebase", "--autostash", "origin", "main")
 
 os.environ.setdefault("FF_PAUSE", "3")      # home internet: Google is fine with a short pause
