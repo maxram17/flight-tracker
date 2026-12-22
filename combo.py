@@ -210,7 +210,11 @@ def load_state():
 
 
 def save_state(state):
-    json.dump(state, open(STATE_FILE, "w", encoding="utf-8"), indent=1)
+    # write to a temp file, then swap it in, so a run that's stopped mid-save can't leave a broken file
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, STATE_FILE)
 
 
 # ---------------- fast-flights (free) ----------------

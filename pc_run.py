@@ -64,6 +64,14 @@ def stay_awake():
 
 
 stay_awake()
+# If the last run was stopped in the middle of saving to GitHub (Task Scheduler now stops a stuck run
+# when the next one is due), undo its half-finished git step so this run can save normally.
+if os.path.isdir(os.path.join(HERE, ".git", "rebase-merge")) or os.path.isdir(os.path.join(HERE, ".git", "rebase-apply")):
+    git("rebase", "--abort")
+lock = os.path.join(HERE, ".git", "index.lock")
+if os.path.exists(lock) and time.time() - os.path.getmtime(lock) > 600:
+    os.remove(lock)
+    print("removed stale .git/index.lock")
 git("pull", "--rebase", "--autostash", "origin", "main")
 
 os.environ.setdefault("FF_PAUSE", "3")      # home internet: Google is fine with a short pause
