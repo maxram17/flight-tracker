@@ -1,48 +1,44 @@
 name: flight-tracker
 
-# Cloud backup, every 6 hours. The main price checks run on Max's PC (pc_run.py, every 6 hours).
-# This job: (1) alerts on Telegram if the PC hasn't checked in PC_STALE_HOURS (= missed a run),
-#           (2) every 2 days, a cheap SerpApi price check (5 searches), (3) alerts if this job itself fails.
+# Cloud watchdog, every 6 hours. The price checks run on Max's PC (pc_run.py -> v2/run.py).
+# This job only checks that the PC saved a run recently (v2/data/state.json) and sends a Telegram
+# if it hasn't (and once when it's back). Google blocks cloud computers, so no price search here.
 on:
   schedule:
-    - cron: "17 3,9,15,21 * * *"   # 8:17 PM, 2:17 AM, 8:17 AM, 2:17 PM Denver (~1h45 after each PC run)
-  workflow_dispatch:          # adds a "Run workflow" button
+    - cron: "17 3,9,15,21 * * *"   # ~1h45 after each PC run (Denver time 8:17 PM, 2:17 AM, 8:17 AM, 2:17 PM)
+  workflow_dispatch:
 
 permissions:
-  contents: write             # lets it save cloud_state.json back to the repo
+  contents: write
 
 concurrency: tracker
 
 jobs:
-  check:
+  watchdog:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install fast-flights
-        run: pip install fast-flights==3.1.0 typing_extensions
-      - name: Cloud check
-        run: python combo.py --cloud
+      - name: Check the PC ran
+        run: python v2/watchdog.py
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
-      - name: Save
+      - name: Save watchdog memory
         if: always()
         run: |
           git config user.name "flight-tracker-bot"
           git config user.email "flight-tracker-bot@users.noreply.github.com"
-          git add cloud_state.json cloud_prices.csv || true
-          git commit -m "cloud check $(date -u +%Y-%m-%d)" || echo "nothing new to save"
-          git checkout -- . && git clean -fd    # the cloud only saves its own two files
+          git add -f v2/data/watchdog.json || true
+          git commit -m "watchdog $(date -u +%Y-%m-%d)" || echo "nothing new to save"
           for i in 1 2 3; do
             if git pull --rebase origin main && git push; then exit 0; fi
             sleep 10
           done
-          echo "Could not save to the repo"; exit 1
+          echo "Could not save"; exit 1
       - name: Telegram alert if this job failed
         if: failure()
         env:
@@ -51,4 +47,4 @@ jobs:
         run: |
           curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
             --data-urlencode chat_id="${TELEGRAM_CHAT_ID}" \
-            --data-urlencode text="Flight tracker problem: the cloud check FAILED. Tell Claude to check GitHub Actions." > /dev/null
+            --data-urlencode text="Flight tracker problem: the cloud watchdog FAILED. Tell Claude to check GitHub Actions." > /dev/null

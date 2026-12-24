@@ -1,0 +1,5 @@
+telegram.txt
+serpapi.txt
+data/
+__pycache__/
+.pytest_cache/
